@@ -30,6 +30,8 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * 订单支付实现。
@@ -59,6 +61,14 @@ public class PaymentServiceImpl implements PaymentService {
     @Resource
     private List<PayProvider> providers;
 
+
+    private final Map<Integer, PayProvider> providerMap;
+
+    public PaymentServiceImpl(List<PayProvider> providers) {
+        this.providerMap = providers.stream()
+                .collect(Collectors.toMap(PayProvider::supportPayType, Function.identity()));
+    }
+
     // ==================== 发起支付 ====================
 
     @Override
@@ -79,10 +89,16 @@ public class PaymentServiceImpl implements PaymentService {
         if (status != OrderStatus.PENDING_PAY) {
             throw new BadRequestException("当前订单状态不允许支付");
         }
-        PayProvider provider = providers.stream()
-                .filter(p -> p.supportPayType() == payType)
-                .findFirst()
-                .orElseThrow(() -> new BadRequestException("该支付方式暂不可用"));
+        //路由到对应方式，o（n）
+//        PayProvider provider = providers.stream()
+//                .filter(p -> p.supportPayType() == payType)
+//                .findFirst()
+//                .orElseThrow(() -> new BadRequestException("该支付方式暂不可用"));
+        //map直接get，o（1）
+        PayProvider provider = providerMap.get(payType);
+        if (provider == null) {
+            throw new PayException("不支持的支付方式");
+        }
 
         // 券价格是「分」，转成元的两位小数
         BigDecimal amount = loadAmountYuan(order.getVoucherId());

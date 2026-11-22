@@ -37,8 +37,8 @@ public class MerchantServiceImpl implements MerchantService {
     private JwtProperties jwtProperties;
     @Resource
     private StringRedisTemplate stringRedisTemplate;
-
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    @Resource
+    private BCryptPasswordEncoder passwordEncoder;
 
     @Override
     public Result<MerchantVO> login(MerchantLoginDTO dto) {

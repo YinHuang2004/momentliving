@@ -25,6 +25,10 @@
             <groupId>com.momentliving</groupId>
             <artifactId>momentliving-pojo</artifactId>
         </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-crypto</artifactId>
+        </dependency>
 
         <!-- Lombok -->
         <dependency>

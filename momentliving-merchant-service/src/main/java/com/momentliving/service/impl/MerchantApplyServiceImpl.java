@@ -32,8 +32,8 @@ public class MerchantApplyServiceImpl implements MerchantApplyService {
     private AdminMapper adminMapper;
     @Resource
     private MerchantMapper merchantMapper;
-
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    @Resource
+    private BCryptPasswordEncoder passwordEncoder;
 
     @Override
     public Result<Long> apply(MerchantApplyDTO dto) {

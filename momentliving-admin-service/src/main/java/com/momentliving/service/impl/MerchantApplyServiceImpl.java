@@ -51,8 +51,8 @@ public class MerchantApplyServiceImpl implements MerchantApplyService {
     private MerchantMapper merchantMapper;
     @Resource
     private ShopClient shopClient;
-
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    @Resource
+    private BCryptPasswordEncoder passwordEncoder;
 
     @Override
     public Result<List<MerchantApply>> list(Integer status, Integer current, Integer pageSize) {

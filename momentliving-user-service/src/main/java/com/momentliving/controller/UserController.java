@@ -36,20 +36,18 @@ public class UserController {
 
 
     /**
-     * 发送验证码（email 与 phone 二选一）
+     * 发送验证码（email 与 phone 二选一，参数保持旧格式 → 前端无需改动）
      * - email：走 SMTP 邮件发送，code 返回 null
      * - phone：演示模式（未接短信），验证码直接返回前端展示，有效期见 expireSeconds
      */
     @PostMapping("code")
     public Result<CaptchaVO> sendCode(@RequestParam(value = "email", required = false) String email,
                                       @RequestParam(value = "phone", required = false) String phone) {
-        if (phone != null && !phone.isBlank()) {
-            log.info("用户:{}请求手机号登录，发送验证码中（演示模式）", phone);
-            return Result.success(userService.sendPhoneCode(phone));
-        }
-        log.info("用户:{}请求邮箱登录，发送验证码中", email);
-        userService.sendCode(email);
-        return Result.success(new CaptchaVO());
+        boolean byPhone = phone != null && !phone.isBlank();
+        String channel = byPhone ? "phone" : "email";
+        String target = byPhone ? phone : email;
+        log.info("发送验证码，channel={}，target={}", channel, target);
+        return Result.success(userService.sendCaptcha(channel, target));
     }
 
     /**
@@ -59,8 +57,7 @@ public class UserController {
     @PostMapping("/login")
     public Result<LoginVO> login(@RequestBody LoginFormDTO loginForm) {
         log.info("用户来登录啦:{}", loginForm);
-
-        return userService.loginByEmail(loginForm);
+        return userService.login(loginForm);
     }
     @PostMapping("/refresh")
     public Result<Map<String, String>> refreshToken(@RequestParam("refreshToken") String refreshToken) {

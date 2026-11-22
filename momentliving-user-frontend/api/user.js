@@ -14,12 +14,12 @@ export const sendCode = ({ email, phone }) => {
 }
 
 /**
- * 验证码登录：POST /api/user/login {email|phone, code}
+ * 统一登录入口：POST /api/user/login，payload 必须带 loginType（password | phone | email）
  * 返回 LoginVO { token, refreshToken, userInfo: {id, nickName, images} }，
  * 用户端双 token 存独立命名空间（userToken/refreshToken），与商家端互不顶号
  */
-export async function loginByCode({ email, phone, code }) {
-  const res = await post('/api/user/login', { email, phone, code })
+async function doLogin(payload) {
+  const res = await post('/api/user/login', payload)
   if (res && res.token) {
     setUserToken(res.token)
     uni.setStorageSync('refreshToken', res.refreshToken || '')
@@ -27,6 +27,17 @@ export async function loginByCode({ email, phone, code }) {
   }
   return res
 }
+
+/** 验证码登录：{email|phone, code}，按入参自动带 loginType（phone 优先） */
+export function loginByCode({ email, phone, code }) {
+  if (phone) {
+    return doLogin({ loginType: 'phone', phone, code })
+  }
+  return doLogin({ loginType: 'email', email, code })
+}
+
+/** 密码登录：{account(手机号或邮箱), password}，loginType='password' */
+export const loginByPassword = ({ account, password }) => doLogin({ loginType: 'password', account, password })
 
 /** 刷新 accessToken：POST /api/user/refresh?refreshToken=，返回 {token, ...} */
 export async function refreshToken(refreshToken) {

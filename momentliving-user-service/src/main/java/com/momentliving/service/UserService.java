@@ -15,24 +15,20 @@ import com.momentliving.vo.UserVO;
 import java.util.List;
 import java.util.Map;
 
-/** 用户账号服务：验证码登录、双 Token 签发/刷新/吊销、密码管理、签到、每日积分与足迹设置 */
+/** 用户账号服务：统一登录入口（策略路由）、验证码发送/校验、双 Token 签发/刷新/吊销、密码管理、签到、每日积分与足迹设置 */
 public interface UserService {
 
     /**
-     * 发送验证码
+     * 发送验证码（channel：email / phone，渠道差异由 CaptchaSender 策略实现）
+     * @return CaptchaVO：邮箱渠道 code 为 null（SMTP 发送）；手机演示渠道返回 code + 有效期秒数
      */
-    void sendCode(String email);
+    CaptchaVO sendCaptcha(String channel, String target);
 
     /**
-     * 发送手机号验证码（演示模式：未接短信服务商，验证码直接返回前端展示）
-     * @return CaptchaVO：code + 有效期秒数
+     * 统一登录入口：按 dto.loginType（password/phone/email）路由到对应 LoginStrategy 认证，
+     * 认证通过后公共收尾签发双 Token。
      */
-    CaptchaVO sendPhoneCode(String phone);
-
-    /**
-     * 登录功能
-     */
-    Result<LoginVO> loginByEmail(LoginFormDTO loginForm);
+    Result<LoginVO> login(LoginFormDTO dto);
 
     /**
      * 刷新refreshtoken

@@ -1,12 +1,9 @@
 package com.momentliving.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
-import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.momentliving.constant.MessageConstant;
 import com.momentliving.constant.RedisConstants;
-import com.momentliving.constant.SystemConstants;
 import com.momentliving.context.UserHolder;
 import com.momentliving.dto.LoginFormDTO;
 import com.momentliving.dto.PasswordResetDTO;
@@ -14,12 +11,15 @@ import com.momentliving.dto.PasswordUpdateDTO;
 import com.momentliving.entity.User;
 import com.momentliving.entity.UserInfo;
 import com.momentliving.exception.BadRequestException;
-import com.momentliving.exception.VerificationCodeException;
 import com.momentliving.mapper.UserMapper;
 import com.momentliving.properties.JwtProperties;
 import com.momentliving.result.Result;
 import com.momentliving.service.UserInfoService;
 import com.momentliving.service.UserService;
+import com.momentliving.service.captcha.CaptchaSendService;
+import com.momentliving.service.captcha.CaptchaService;
+import com.momentliving.service.login.LoginStrategy;
+import com.momentliving.service.login.LoginType;
 import com.momentliving.utils.JwtUtils;
 import com.momentliving.utils.RegexUtils;
 import com.momentliving.vo.CaptchaVO;
@@ -30,11 +30,8 @@ import com.momentliving.vo.UserVO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.connection.BitFieldSubCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.mail.SimpleMailMessage;
-import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -43,11 +40,12 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * 用户服务实现：双 Token 签发/刷新/吊销（Redis key login:refresh:{userId}）、BCrypt 密码管理、
+ * 用户服务实现：登录策略路由（loginType → LoginStrategy，新增登录方式只加实现类）、
+ * 双 Token 签发/刷新/吊销（Redis key login:refresh:{userId}）、BCrypt 密码管理、
  * Bitmap 签到、每日积分与足迹设置
  */
 @Service
@@ -63,146 +61,37 @@ public class UserServiceImpl implements UserService {
     @Resource
     private UserInfoService userInfoService;
     @Resource
-    private JavaMailSender mailSender;
+    private CaptchaService captchaService;
+    @Resource
+    private CaptchaSendService captchaSendService;
+    @Resource
+    private BCryptPasswordEncoder passwordEncoder;
+    private final Map<LoginType, LoginStrategy> loginStrategies;
 
-    @Value("${spring.mail.username}")
-    private String mailFrom;   // 发件人
+    public UserServiceImpl(List<LoginStrategy> strategies) {
+        this.loginStrategies = strategies.stream()
+                .collect(Collectors.toMap(LoginStrategy::supportType, Function.identity()));
+    }
+    @Override
+    public Result<LoginVO> login(LoginFormDTO dto) {
+        LoginType type = LoginType.of(dto.getLoginType());
+        LoginStrategy strategy = loginStrategies.get(type);
+        if (strategy == null) {
+            throw new BadRequestException("不支持的登录方式: " + dto.getLoginType());
+        }
+        User user = strategy.authenticate(dto);      // 策略只管认证
+        return buildLoginVO(user);                   // 公共收尾：双 Token + 写 Redis 登录态
+    }
+
 
     /**
-     * BCrypt 密码编码器（与 merchant/admin 端同一套加密约定）。
-     * 只引入 spring-security-crypto 单包，不含 Security 完整 starter，无自动登录页等副作用。
-     */
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
-
-    /**
-     * 发送验证码
+     * 发送验证码（email/phone 渠道由 CaptchaSendService 路由；防刷/生成/存储在 AbstractCaptchaSender 骨架）
      */
     @Override
-    public void sendCode(String email) {
-        // 1. 校验邮箱格式
-        if (RegexUtils.isEmailInvalid(email)) {
-            throw new BadRequestException("邮箱格式错误");
-        }
-        String intervalKey = RedisConstants.LOGIN_CODE_INTERVAL_KEY + email;
-        Boolean isSuccess = stringRedisTemplate.opsForValue().setIfAbsent(intervalKey, "1", RedisConstants.LOGIN_CODE_INTERVAL_TTL, TimeUnit.SECONDS);
-        if (!isSuccess) {
-            throw new BadRequestException("验证码发送间隔过短，请稍后再试");
-        }
-        // 2. 生成 6 位验证码
-        String code = RandomUtil.randomNumbers(6);
-        // 3. 存 Redis（key 用邮箱，2 分钟有效）
-        stringRedisTemplate.opsForValue().set(
-                RedisConstants.LOGIN_CODE_KEY + email,
-                code,
-                RedisConstants.LOGIN_CODE_TTL,
-                TimeUnit.MINUTES
-        );
-        // 4. 真正发送到 QQ 邮箱
-        sendEmailCode(email, code);
-    }
-    /**
-     * 发送邮件验证码（QQ SMTP）
-     */
-    private void sendEmailCode(String email, String code) {
-        SimpleMailMessage message = new SimpleMailMessage();
-        message.setFrom(mailFrom);
-        message.setTo(email);
-        message.setSubject("【一刻生活】登录验证码");
-        message.setText("您的登录验证码是：" + code + "，2 分钟内有效。如非本人操作请忽略。");
-        mailSender.send(message);
-        log.info("验证码已发送至邮箱：{}", email);
+    public CaptchaVO sendCaptcha(String channel, String target) {
+        return captchaSendService.send(channel, target);
     }
 
-    /**
-     * 发送手机号验证码（演示模式：未接短信服务商，验证码直接返回前端展示）。
-     * 过期由 Redis TTL 保证（LOGIN_CODE_TTL 分钟），前端按 expireSeconds 做过期倒计时。
-     */
-    @Override
-    public CaptchaVO sendPhoneCode(String phone) {
-        // 1. 校验手机号格式
-        if (RegexUtils.isPhoneInvalid(phone)) {
-            throw new BadRequestException("手机号格式错误");
-        }
-        // 2. 60s 发送间隔防刷（与邮箱验证码共用 interval key 规则）
-        String intervalKey = RedisConstants.LOGIN_CODE_INTERVAL_KEY + phone;
-        Boolean isSuccess = stringRedisTemplate.opsForValue().setIfAbsent(
-                intervalKey, "1", RedisConstants.LOGIN_CODE_INTERVAL_TTL, TimeUnit.SECONDS);
-        if (!isSuccess) {
-            throw new BadRequestException("验证码发送间隔过短，请稍后再试");
-        }
-        // 3. 生成 6 位验证码，存 Redis（key 用手机号，LOGIN_CODE_TTL 分钟有效）
-        String code = RandomUtil.randomNumbers(6);
-        stringRedisTemplate.opsForValue().set(
-                RedisConstants.LOGIN_CODE_KEY + phone,
-                code,
-                RedisConstants.LOGIN_CODE_TTL,
-                TimeUnit.MINUTES
-        );
-        // 4. 演示模式：直接返回前端展示，同时打日志留痕
-        log.info("手机号验证码（演示模式，直接返回前端）：{} -> {}", phone, code);
-        return CaptchaVO.builder()
-                .code(code)
-                .expireSeconds(RedisConstants.LOGIN_CODE_TTL * 60)
-                .build();
-    }
-
-    /**
-     * 登录功能（phone 与 email 二选一，phone 优先）
-     */
-    public Result<LoginVO> loginByEmail(LoginFormDTO loginForm) {
-        if (StrUtil.isNotBlank(loginForm.getPhone())) {
-            return loginByPhone(loginForm);
-        }
-        String email = loginForm.getEmail();
-        String code = loginForm.getCode();
-
-        if (RegexUtils.isEmailInvalid(email)) {
-            throw new BadRequestException(MessageConstant.EMAIL_FORMAT_ERROR);
-        }
-
-        String cacheCode = stringRedisTemplate.opsForValue().get(RedisConstants.LOGIN_CODE_KEY + email);
-        if (cacheCode == null) {
-            throw new VerificationCodeException(MessageConstant.VERIFICATION_CODE_EXPIRED);
-        }
-
-        if (!cacheCode.equals(code)) {
-            throw new VerificationCodeException(MessageConstant.VERIFICATION_CODE_ERROR);
-        }
-        //比较完立马删除验证码(防止用户在验证码有效期重复调用login）
-        stringRedisTemplate.delete(RedisConstants.LOGIN_CODE_KEY + email);
-        //从数据库根据号码查询用户信息
-
-        User user= userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getEmail, email));
-        if(user==null){
-            user = addUserWithEmail(email);
-        }
-        return buildLoginVO(user);
-
-    }
-
-    /**
-     * 手机号验证码登录：校验 Redis 验证码（过期/错误分别提示），用后即删，手机号不存在则注册新用户
-     */
-    private Result<LoginVO> loginByPhone(LoginFormDTO loginForm) {
-        String phone = loginForm.getPhone();
-        if (RegexUtils.isPhoneInvalid(phone)) {
-            throw new BadRequestException("手机号格式错误");
-        }
-        String cacheCode = stringRedisTemplate.opsForValue().get(RedisConstants.LOGIN_CODE_KEY + phone);
-        if (cacheCode == null) {
-            // Redis key 到期自动删除 = 验证码已过有效期
-            throw new VerificationCodeException(MessageConstant.VERIFICATION_CODE_EXPIRED);
-        }
-        if (!cacheCode.equals(loginForm.getCode())) {
-            throw new VerificationCodeException(MessageConstant.VERIFICATION_CODE_ERROR);
-        }
-        stringRedisTemplate.delete(RedisConstants.LOGIN_CODE_KEY + phone);
-        User user = userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getPhone, phone));
-        if (user == null) {
-            user = addUserWithPhone(phone);
-        }
-        return buildLoginVO(user);
-    }
     private Result<LoginVO> buildLoginVO(User user){
         //为什么需要双token，单token痛点在哪
         //token有效期短，安全，但用户半小时就要重新登录，体验差
@@ -340,36 +229,24 @@ public class UserServiceImpl implements UserService {
         if (RegexUtils.isEmailInvalid(email)) {
             throw new BadRequestException("邮箱格式错误");
         }
-        if (StrUtil.isBlank(dto.getCode())) {
-            throw new BadRequestException("请输入邮箱验证码");
-        }
         if (StrUtil.isBlank(dto.getNewPassword()) || dto.getNewPassword().length() < 6
                 || dto.getNewPassword().length() > 32) {
             throw new BadRequestException("新密码长度需在 6~32 位之间");
         }
-        // 2. 校验邮箱验证码（复用登录验证码：POST /user/code?email=xxx 发送，2 分钟有效）
-        //    与登录不同：这里"验证码过期"和"验证码错误"都要拦，且先于查用户执行——
-        //    避免攻击者用任意邮箱枚举注册状态
-        String cacheCode = stringRedisTemplate.opsForValue().get(RedisConstants.LOGIN_CODE_KEY + email);
-        if (cacheCode == null) {
-            throw new VerificationCodeException(MessageConstant.VERIFICATION_CODE_EXPIRED);
-        }
-        if (!cacheCode.equals(dto.getCode())) {
-            throw new VerificationCodeException(MessageConstant.VERIFICATION_CODE_ERROR);
-        }
-        // 3. 验证码用后即删（防重放：同一个验证码不允许重置两次密码）
-        stringRedisTemplate.delete(RedisConstants.LOGIN_CODE_KEY + email);
-        // 4. 邮箱必须已注册（找回密码≠登录，不存在自动注册）
+        // 2. 校验邮箱验证码（公共组件 CaptchaService：过期/错误分开提示、GETDEL 用后即删防重放）。
+        //    必须先于查用户执行——避免攻击者用任意邮箱枚举注册状态；验证码为空也由它统一拦截
+        captchaService.verifyAndConsume(email, dto.getCode());
+        // 3. 邮箱必须已注册（找回密码≠登录，不存在自动注册）
         User user = userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getEmail, email));
         if (user == null) {
             throw new BadRequestException("该邮箱尚未注册");
         }
-        // 5. 重置密码（只更新 password 列）
+        // 4. 重置密码（只更新 password 列）
         User update = new User();
         update.setId(user.getId());
         update.setPassword(passwordEncoder.encode(dto.getNewPassword()));
         userMapper.updateById(update);
-        // 6. ★ 吊销登录态：删 Redis RefreshToken，盗号者手里的旧 token 全部作废
+        // 5. ★ 吊销登录态：删 Redis RefreshToken，盗号者手里的旧 token 全部作废
         stringRedisTemplate.delete(RedisConstants.LOGIN_USER_KEY + user.getId());
         log.info("邮箱:{} 找回密码成功，已吊销该用户全部登录态", email);
     }
@@ -403,40 +280,6 @@ public class UserServiceImpl implements UserService {
         return Result.success(userVO);
     }
 
-
-    /** 邮箱首次登录自动注册（随机昵称 + 初始化 user_info 行） */
-    private User addUserWithEmail(String email) {
-        log.info("通过 email 新增用户:{}", email);
-        //随机昵称
-        String nickName = SystemConstants.USER_NICK_NAME_PREFIX + RandomUtil.randomString(10);
-        User user = User.builder().email(email).nickName(nickName).phone("").build();
-        userMapper.insert(user);
-        initUserInfo(user.getId());
-        return user;
-    }
-
-    /** 手机号首次登录自动注册 */
-    private User addUserWithPhone(String phone) {
-        log.info("通过 phone 新增用户:{}", phone);
-        String nickName = SystemConstants.USER_NICK_NAME_PREFIX + RandomUtil.randomString(10);
-        User user = User.builder().phone(phone).nickName(nickName).build();
-        userMapper.insert(user);
-        initUserInfo(user.getId());
-        return user;
-    }
-
-    /**
-     * 注册时同步初始化 user_info 行（详情资料表）。
-     * 否则后续 PUT /user/info 的 updateById 匹配不到主键，影响 0 行且静默"成功"，资料永远保存不上。
-     */
-    private void initUserInfo(Long userId) {
-        UserInfo info = new UserInfo();
-        info.setUserId(userId);
-        info.setFans(0);
-        info.setFollowee(0);
-        info.setCredits(0);
-        userInfoService.save(info);
-    }
     @Override
     public List<UserVO> selectUsersByIdsOrdered(List<Long> ids) {
         // 直接调用 Mapper 层的方法

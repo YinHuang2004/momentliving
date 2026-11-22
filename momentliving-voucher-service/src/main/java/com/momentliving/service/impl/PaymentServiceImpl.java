@@ -234,10 +234,11 @@ public class PaymentServiceImpl implements PaymentService {
         if (payment == null || payment.getStatus() == null || payment.getStatus() != 1) {
             throw new BadRequestException("支付流水状态异常，无法退款");
         }
-        PayProvider provider = providers.stream()
-                .filter(p -> p.supportPayType() == payment.getPayType())
-                .findFirst()
-                .orElseThrow(() -> new PayException("原支付渠道不可用，无法原路退款"));
+        // 退款按原支付渠道回路由：与下单同一条 Map 路由（Collectors.toMap 重复 key 启动即抛异常，天然 fail-fast）
+        PayProvider provider = providerMap.get(payment.getPayType());
+        if (provider == null) {
+            throw new PayException("原支付渠道不可用，无法原路退款");
+        }
         provider.refund(orderId, payment.getAmount(), "用户申请退款");
 
         // 渠道退回成功后流转两个状态（同一事务）

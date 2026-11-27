@@ -24,6 +24,7 @@ import com.momentliving.service.ShopService;
 import com.momentliving.utils.RedisData;
 import com.momentliving.vo.ShopVO;
 import com.momentliving.vo.UserVO;
+import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.geo.Distance;
@@ -36,10 +37,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static com.baomidou.mybatisplus.core.toolkit.Wrappers.query;
@@ -66,8 +70,33 @@ public class ShopServiceImpl implements ShopService {
 
     @Resource
     private ShopSearchService shopSearchService;
-    //线程池创建线程
-    private static final ExecutorService executorService= Executors.newFixedThreadPool(10);
+
+    /**
+     * 逻辑过期缓存重建专用线程池。
+     *
+     * <p>固定 10 个线程保留原并发度；有界队列防止 Redis/DB 故障时重建任务无限堆积导致 OOM。
+     * AbortPolicy 让提交方感知过载：本服务会释放重建锁并继续返回旧缓存，等待后续请求重试，
+     * 不使用 CallerRunsPolicy，避免把慢重建任务压回 Tomcat 请求线程。
+     */
+    private static final int CACHE_REBUILD_THREADS = 10;
+    private static final int CACHE_REBUILD_QUEUE_CAPACITY = 100;
+    private static final AtomicInteger CACHE_REBUILD_THREAD_INDEX = new AtomicInteger(1);
+    private static final ThreadFactory CACHE_REBUILD_THREAD_FACTORY = task -> {
+        Thread thread = new Thread(task,
+                "shop-cache-rebuild-" + CACHE_REBUILD_THREAD_INDEX.getAndIncrement());
+        thread.setDaemon(false);
+        return thread;
+    };
+
+    private final ThreadPoolExecutor cacheRebuildExecutor = new ThreadPoolExecutor(
+            CACHE_REBUILD_THREADS,
+            CACHE_REBUILD_THREADS,
+            0L,
+            TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(CACHE_REBUILD_QUEUE_CAPACITY),
+            CACHE_REBUILD_THREAD_FACTORY,
+            new ThreadPoolExecutor.AbortPolicy()
+    );
 
     @Override
     public ShopVO queryById(Long id) {
@@ -111,25 +140,48 @@ public class ShopServiceImpl implements ShopService {
                         return BeanUtil.copyProperties(doubleCheckData.getData(), ShopVO.class);
                     }
                 }
-                //开启独立线程去查询数据库
-                executorService.submit(() ->{
-                    try{
-                        //重建缓存，实际中缓存过期时期应该是30minutes+0-5分钟
-                        Long logicalExpireSeconds=RedisConstants.CACHE_SHOP_TTL*60+ThreadLocalRandom.current().nextLong(300);
-                        saveShop2Redis(id,logicalExpireSeconds);
-                    }catch (Exception e){
-                        throw new RuntimeException(e);
-                    }finally {
-                        //释放互斥锁
-                        stringRedisTemplate.delete(lockKey);
-                    }
-                });
+                // 开启独立线程查询数据库；任务只显式捕获 id/lockKey，不依赖请求线程的 UserHolder。
+                try {
+                    cacheRebuildExecutor.execute(() -> {
+                        try {
+                            // 重建缓存，逻辑过期时间 = 30 minutes + 0~5 分钟随机抖动
+                            long logicalExpireSeconds = RedisConstants.CACHE_SHOP_TTL * 60
+                                    + ThreadLocalRandom.current().nextLong(300);
+                            saveShop2Redis(id, logicalExpireSeconds);
+                        } catch (Exception e) {
+                            log.error("店铺缓存异步重建失败，shopId={}", id, e);
+                        } finally {
+                            // 任务成功或失败都释放互斥锁
+                            stringRedisTemplate.delete(lockKey);
+                        }
+                    });
+                } catch (RejectedExecutionException e) {
+                    // 队列已满/应用正在关闭：不阻塞请求线程，释放锁，让后续请求有机会重试重建。
+                    stringRedisTemplate.delete(lockKey);
+                    log.warn("店铺缓存重建线程池已饱和，放弃本次任务，shopId={}, active={}, queued={}",
+                            id, cacheRebuildExecutor.getActiveCount(), cacheRebuildExecutor.getQueue().size());
+                }
             }
         }catch (Exception e){
             throw new RuntimeException(e);
         }
         //无论是获取锁成功与否都需要返回数据（只是失败返回旧数据，成功返回新数据）
         return BeanUtil.copyProperties(redisData.getData(), ShopVO.class);
+    }
+
+    /** 应用关闭时优雅停止缓存重建线程，避免非守护线程拖住 JVM。 */
+    @PreDestroy
+    public void shutdownCacheRebuildExecutor() {
+        cacheRebuildExecutor.shutdown();
+        try {
+            if (!cacheRebuildExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                int dropped = cacheRebuildExecutor.shutdownNow().size();
+                log.warn("店铺缓存重建线程池未在 5 秒内停止，已中断，丢弃任务数={}", dropped);
+            }
+        } catch (InterruptedException e) {
+            cacheRebuildExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
     /**
      * 缓存未命中时：同步查DB重建缓存，只需要一个线程去重建缓存（兜底物理删除/新增/冷数据场景）
@@ -206,7 +258,7 @@ public class ShopServiceImpl implements ShopService {
      * 新增店铺，返回自增 ID。
      * ★ 分布式事务：商家入驻审核经 Feign 调到这里时，XID 已由 Seata 的 Feign 集成透传，
      *   @Transactional 提交前数据源代理会向 TC 注册分支并记录 undo_log，失败时随全局事务回滚。
-     * @param shop
+     * @param 
      */
     @Override
     @Transactional

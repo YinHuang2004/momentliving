@@ -4,6 +4,7 @@ import com.momentliving.config.PayProperties;
 import com.momentliving.exception.BadRequestException;
 import com.momentliving.result.Result;
 import com.momentliving.service.PaymentService;
+import com.momentliving.pay.MockPayProvider;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
@@ -12,6 +13,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -33,6 +35,8 @@ public class PayNotifyController {
     private PaymentService paymentService;
     @Resource
     private PayProperties payProperties;
+    @Resource
+    private StringRedisTemplate stringRedisTemplate;
 
     /** 支付宝异步通知（form 编码参数） */
     @PostMapping(value = "/alipay/notify")
@@ -56,9 +60,15 @@ public class PayNotifyController {
      * 与真实回调走同一个 processPaid，验签位置由开关替代（开关关闭即视为非法请求）。
      */
     @PostMapping(value = "/mock/notify")
-    public String mockNotify(@RequestParam("orderId") Long orderId) {
+    public String mockNotify(@RequestParam("orderId") Long orderId,
+                             @RequestParam("amount") String amount,
+                             @RequestParam("token") String token) {
         if (!payProperties.isMockEnabled()) {
             throw new BadRequestException("mock 支付通道未开启");
+        }
+        String binding = stringRedisTemplate.opsForValue().getAndDelete(MockPayProvider.MOCK_TOKEN_PREFIX + token);
+        if (binding == null || !binding.startsWith(orderId + ":") || !binding.endsWith(":" + amount)) {
+            throw new BadRequestException("mock 支付凭证无效、已使用或与订单不匹配");
         }
         log.warn("MOCK 支付回调触发（仅演示环境使用），orderId={}", orderId);
         boolean ok = paymentService.processPaid(orderId, "mock-" + System.currentTimeMillis(), "{\"channel\":\"mock\"}");

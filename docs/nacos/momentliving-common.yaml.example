@@ -24,7 +24,9 @@ mybatis-plus:
 
 momentliving:
   jwt:
-    secret: ${JWT_SECRET}
+    # Access/Refresh 使用独立密钥，长效 refresh token 不能冒充业务 access token。
+    access-secret: ${JWT_ACCESS_SECRET}
+    refresh-secret: ${JWT_REFRESH_SECRET}
     access-token-ttl: 30
     refresh-token-ttl: 7
     token-name: authorization

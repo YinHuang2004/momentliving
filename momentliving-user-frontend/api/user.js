@@ -44,6 +44,11 @@ export async function refreshToken(refreshToken) {
   const res = await post(`/api/user/refresh?refreshToken=${encodeURIComponent(refreshToken)}`)
   if (res && (res.token || res.accessToken)) {
     setUserToken(res.token || res.accessToken)
+    // 后端采用 Refresh Token Rotation：新 token 必须与 access token 一起原子替换，
+    // 否则下一次刷新仍携带已失效的旧 refresh token。
+    if (res.refreshToken) {
+      uni.setStorageSync('refreshToken', res.refreshToken)
+    }
   }
   return res
 }

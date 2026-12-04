@@ -34,10 +34,7 @@ public class FeignIdentityInterceptor implements RequestInterceptor {
         String merchantShopId = merchant == null || merchant.getShopId() == null
                 ? null : merchant.getShopId().toString();
         String adminId = admin == null ? null : admin.getId().toString();
-        if (userId == null && merchantId == null && adminId == null) {
-            return;
-        }
-
+        // 即使后台任务没有终端用户身份也必须签名；否则 /feign/** 会退化成“无身份即放行”。
         set(template, InternalRequestSigner.USER_ID, userId);
         set(template, InternalRequestSigner.MERCHANT_ID, merchantId);
         set(template, InternalRequestSigner.MERCHANT_SHOP_ID, merchantShopId);

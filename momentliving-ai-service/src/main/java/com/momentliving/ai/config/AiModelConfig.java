@@ -78,11 +78,20 @@ public class AiModelConfig {
 
     /** 上游微服务调用客户端（带读写超时）。 */
     @Bean
-    public RestClient upstreamRestClient(AiProperties props) {
+    public RestClient upstreamRestClient(AiProperties props, InternalSigningInterceptor signingInterceptor) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(props.upstream().timeoutSeconds()));
         factory.setReadTimeout(Duration.ofSeconds(props.upstream().timeoutSeconds()));
-        return RestClient.builder().requestFactory(factory).build();
+        return RestClient.builder()
+                .requestFactory(factory)
+                .requestInterceptor(signingInterceptor)
+                .build();
+    }
+
+    @Bean
+    public InternalSigningInterceptor internalSigningInterceptor(
+            com.momentliving.properties.InternalAuthProperties properties) {
+        return new InternalSigningInterceptor(properties);
     }
 
     /**

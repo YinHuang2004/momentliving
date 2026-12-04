@@ -25,7 +25,8 @@ spring:
 momentliving:
   pay:
     order-timeout-minutes: 30
-    mock-enabled: true
+    # 默认关闭；本地 profile 显式开启后，每次支付使用绑定订单/用户/金额的一次性凭证。
+    mock-enabled: false
     mock-callback-url: http://localhost:8080/pay/mock/notify
     alipay:
       enabled: ${ALIPAY_ENABLED:false}

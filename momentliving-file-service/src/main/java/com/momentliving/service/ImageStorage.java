@@ -16,12 +16,12 @@ public interface ImageStorage {
      * @param dir  业务目录（blogs/shops/avatars/icons/vouchers/reviews）
      * @return 可访问的完整 URL
      */
-    String upload(MultipartFile file, String dir);
+    String upload(MultipartFile file, String dir, String owner);
 
     /**
      * 删除文件
      *
      * @param url 上传时返回的完整 URL
      */
-    void delete(String url);
+    void delete(String url, String owner);
 }

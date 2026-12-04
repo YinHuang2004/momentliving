@@ -6,6 +6,7 @@ import com.momentliving.utils.RegexUtils;
 import com.momentliving.vo.CaptchaVO;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Value;
 
 /**
  * 手机号渠道：演示模式（未接短信服务商），验证码直接返回前端展示 + 日志留痕。
@@ -14,6 +15,9 @@ import org.springframework.stereotype.Component;
 @Component
 @Slf4j
 public class PhoneCaptchaSender extends AbstractCaptchaSender {
+
+    @Value("${momentliving.captcha.phone-demo-enabled:false}")
+    private boolean phoneDemoEnabled;
 
     @Override
     public String channel() {
@@ -29,7 +33,11 @@ public class PhoneCaptchaSender extends AbstractCaptchaSender {
 
     @Override
     protected CaptchaVO doSend(String target, String code) {
-        log.info("手机号验证码（演示模式，直接返回前端）：{} -> {}", target, code);
+        if (!phoneDemoEnabled) {
+            throw new com.momentliving.exception.BadRequestException("短信服务未配置，请使用邮箱验证码登录");
+        }
+        log.warn("手机号验证码演示模式已启用，仅允许本地开发环境使用，phone={}",
+                target.replaceAll("(\\d{3})\\d{4}(\\d{4})", "$1****$2"));
         return CaptchaVO.builder()
                 .code(code)
                 .expireSeconds(RedisConstants.LOGIN_CODE_TTL * 60)

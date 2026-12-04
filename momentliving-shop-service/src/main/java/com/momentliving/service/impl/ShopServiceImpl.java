@@ -32,6 +32,7 @@ import org.springframework.data.geo.GeoResult;
 import org.springframework.data.geo.GeoResults;
 import org.springframework.data.redis.connection.RedisGeoCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -81,6 +82,9 @@ public class ShopServiceImpl implements ShopService {
     private static final int CACHE_REBUILD_THREADS = 10;
     private static final int CACHE_REBUILD_QUEUE_CAPACITY = 100;
     private static final AtomicInteger CACHE_REBUILD_THREAD_INDEX = new AtomicInteger(1);
+    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    + "return redis.call('del', KEYS[1]) else return 0 end", Long.class);
     private static final ThreadFactory CACHE_REBUILD_THREAD_FACTORY = task -> {
         Thread thread = new Thread(task,
                 "shop-cache-rebuild-" + CACHE_REBUILD_THREAD_INDEX.getAndIncrement());
@@ -125,9 +129,12 @@ public class ShopServiceImpl implements ShopService {
 
         //过期了就需要获取锁重建缓存
         String lockKey= RedisConstants.LOCK_SHOP_KEY+id;
+        String lockToken = UUID.randomUUID().toString();
         boolean isLock=false;
+        boolean handedOff = false;
         try{
-            isLock = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, "1", RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS);
+            isLock = stringRedisTemplate.opsForValue().setIfAbsent(
+                    lockKey, lockToken, RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS);
             //如果获取锁失败直接返回旧数据
             if(isLock){
                 //获取锁成功后先双检(为什么要双检，因为假设线程a刚释放锁时碰巧有锁尝试获取锁，此时获取成功后就不会递归回去了，此时双检能减少数据库压力
@@ -137,6 +144,7 @@ public class ShopServiceImpl implements ShopService {
                     RedisData<Shop> doubleCheckData = JSONUtil.toBean(doubleCheckJson, new TypeReference<RedisData<Shop>>() {},false);
                     if(doubleCheckData.getExpireTime().isAfter(LocalDateTime.now())){
                         //双检发现缓存已经被其他线程重建且未过期：直接释放锁返回
+                        unlock(lockKey, lockToken);
                         return BeanUtil.copyProperties(doubleCheckData.getData(), ShopVO.class);
                     }
                 }
@@ -152,18 +160,23 @@ public class ShopServiceImpl implements ShopService {
                             log.error("店铺缓存异步重建失败，shopId={}", id, e);
                         } finally {
                             // 任务成功或失败都释放互斥锁
-                            stringRedisTemplate.delete(lockKey);
+                            unlock(lockKey, lockToken);
                         }
                     });
+                    handedOff = true;
                 } catch (RejectedExecutionException e) {
                     // 队列已满/应用正在关闭：不阻塞请求线程，释放锁，让后续请求有机会重试重建。
-                    stringRedisTemplate.delete(lockKey);
+                    unlock(lockKey, lockToken);
                     log.warn("店铺缓存重建线程池已饱和，放弃本次任务，shopId={}, active={}, queued={}",
                             id, cacheRebuildExecutor.getActiveCount(), cacheRebuildExecutor.getQueue().size());
                 }
             }
         }catch (Exception e){
             throw new RuntimeException(e);
+        } finally {
+            if (isLock && !handedOff) {
+                unlock(lockKey, lockToken);
+            }
         }
         //无论是获取锁成功与否都需要返回数据（只是失败返回旧数据，成功返回新数据）
         return BeanUtil.copyProperties(redisData.getData(), ShopVO.class);
@@ -196,32 +209,45 @@ public class ShopServiceImpl implements ShopService {
             throw new BadRequestException(MessageConstant.SHOP_NOT_EXIST);
         }
         String lockKey = RedisConstants.LOCK_SHOP_KEY + id;
-        boolean isLock = false;
-        try {
-            isLock = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(lockKey, "sync_build", RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS);
-            if (!isLock) {
-                Thread.sleep(50);
-                return queryById(id);
+        for (int attempt = 0; attempt < 5; attempt++) {
+            String lockToken = UUID.randomUUID().toString();
+            boolean acquired = Boolean.TRUE.equals(stringRedisTemplate.opsForValue()
+                    .setIfAbsent(lockKey, lockToken, RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS));
+            if (!acquired) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("等待缓存重建时线程被中断", e);
+                }
+                String rebuilt = stringRedisTemplate.opsForValue().get(key);
+                if (StrUtil.isNotBlank(rebuilt)) {
+                    RedisData<Shop> data = JSONUtil.toBean(
+                            rebuilt, new TypeReference<RedisData<Shop>>() {}, false);
+                    return BeanUtil.copyProperties(data.getData(), ShopVO.class);
+                }
+                continue;
             }
-            // 查DB
-            Shop shop = shopMapper.selectById(id);
-            if (Objects.isNull(shop)) {
-                // DB不存在：缓存空值5分钟防穿透
-
-                stringRedisTemplate.opsForValue().set(key, "", 5, TimeUnit.MINUTES);
-                throw new BadRequestException(MessageConstant.SHOP_NOT_EXIST);
-            }
-            // 存在则写入缓存
-            saveShop2Redis(id, RedisConstants.CACHE_SHOP_TTL * 60L);
-            return BeanUtil.copyProperties(shop, ShopVO.class);
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
-        } finally {
-            if (isLock) {
-                stringRedisTemplate.delete(lockKey);
+            try {
+                Shop shop = shopMapper.selectById(id);
+                if (Objects.isNull(shop)) {
+                    stringRedisTemplate.opsForValue().set(key, "", 5, TimeUnit.MINUTES);
+                    throw new BadRequestException(MessageConstant.SHOP_NOT_EXIST);
+                }
+                saveShop2Redis(id, RedisConstants.CACHE_SHOP_TTL * 60L);
+                return BeanUtil.copyProperties(shop, ShopVO.class);
+            } finally {
+                unlock(lockKey, lockToken);
             }
         }
+        // 锁竞争持续存在时有界降级查库，避免递归调用占满 Tomcat 栈与线程。
+        Shop shop = shopMapper.selectById(id);
+        if (shop == null) throw new BadRequestException(MessageConstant.SHOP_NOT_EXIST);
+        return BeanUtil.copyProperties(shop, ShopVO.class);
+    }
+
+    private void unlock(String lockKey, String lockToken) {
+        stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(lockKey), lockToken);
     }
 
     /**

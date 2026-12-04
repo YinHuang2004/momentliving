@@ -115,8 +115,10 @@ public class UserServiceImpl implements UserService {
         //    → 签发新的 AccessToken
 
         //开启主键id开关，根据主键id生成jwt
-        String accessToken = JwtUtils.createAccessToken(user.getId(),jwtProperties.getAccessTokenTtl(),jwtProperties.getSecret());
-        String refreshToken = JwtUtils.createRefreshToken(user.getId(),jwtProperties.getRefreshTokenTtl(),jwtProperties.getSecret());
+        String accessToken = JwtUtils.createAccessToken(user.getId(), jwtProperties.getAccessTokenTtl(),
+                jwtProperties.getAccessSecret());
+        String refreshToken = JwtUtils.createRefreshToken(user.getId(), jwtProperties.getRefreshTokenTtl(),
+                jwtProperties.getRefreshSecret());
         //将refreshtoken存入redis中
         stringRedisTemplate.opsForValue().set(
                 RedisConstants.LOGIN_USER_KEY + user.getId(),
@@ -133,7 +135,7 @@ public class UserServiceImpl implements UserService {
         // 1. 解析 RefreshToken 获取 userId
         Long userId;
         try {
-            userId = JwtUtils.getUserId(refreshToken,jwtProperties.getSecret());
+            userId = JwtUtils.getUserId(refreshToken, jwtProperties.getRefreshSecret());
         } catch (Exception e) {
             throw new BadRequestException("RefreshToken 无效或已过期，请重新登录");
         }
@@ -146,8 +148,10 @@ public class UserServiceImpl implements UserService {
         }
 
         // 3. 签发新的 AccessToken+RefreshToken（令牌轮换
-        String newAccessToken = JwtUtils.createAccessToken(userId,jwtProperties.getAccessTokenTtl(),jwtProperties.getSecret());
-        String newRefreshToken=JwtUtils.createRefreshToken(userId,jwtProperties.getRefreshTokenTtl(),jwtProperties.getSecret());
+        String newAccessToken = JwtUtils.createAccessToken(userId, jwtProperties.getAccessTokenTtl(),
+                jwtProperties.getAccessSecret());
+        String newRefreshToken = JwtUtils.createRefreshToken(userId, jwtProperties.getRefreshTokenTtl(),
+                jwtProperties.getRefreshSecret());
         //覆盖旧refreshToken
         stringRedisTemplate.opsForValue().set(
                 RedisConstants.LOGIN_USER_KEY + userId,

@@ -97,8 +97,8 @@ public class VoucherOrderServiceImpl implements VoucherOrderService {
     }
 
     /**
-     * 秒杀下单主链路：Lua 原子预扣预占 → 发 MQ 同步等 Confirm →
-     * 按发送结果把预占标记为 CONFIRMED/PENDING（PENDING 由对账任务重投）
+     * 秒杀下单主链路：Lua 原子预扣预占 → 异步发 MQ 后立即返回 →
+     * Confirm 回调把预占标记为 CONFIRMED/PENDING（PENDING 由对账任务重投）。
      */
     @Override
     @Transactional
@@ -137,17 +137,15 @@ public class VoucherOrderServiceImpl implements VoucherOrderService {
                 .status(0)
                 .createTime(LocalDateTime.now())
                 .build();
-        boolean confirmed = seckillMqPublisher.publish(voucherOrder);
-        reservationService.updateAttempt(
-                voucherId,
-                orderId,
-                new SeckillReservationService.Reservation(
-                        userId, (int) reserveResult, System.currentTimeMillis(), "PENDING", 0),
-                confirmed ? "CONFIRMED" : "PENDING",
-                1);
-        if (!confirmed) {
-            log.warn("MQ 发送结果不确定，订单保留在 Redis 等待恢复任务，orderId={}", orderId);
-        }
+        SeckillReservationService.Reservation reservation = new SeckillReservationService.Reservation(
+                userId, (int) reserveResult, System.currentTimeMillis(), "PENDING", 0);
+        seckillMqPublisher.publishAsync(voucherOrder, confirmed -> {
+            reservationService.updateAttempt(voucherId, orderId, reservation,
+                    confirmed ? "CONFIRMED" : "PENDING", 1);
+            if (!confirmed) {
+                log.warn("MQ 发送结果不确定，订单保留在 Redis 等待恢复任务，orderId={}", orderId);
+            }
+        });
         return Result.success(orderId);
     }
 

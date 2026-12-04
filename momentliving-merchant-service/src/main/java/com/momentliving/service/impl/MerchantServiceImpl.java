@@ -61,7 +61,8 @@ public class MerchantServiceImpl implements MerchantService {
         }
         // 4. 签发商家端 AccessToken
         String token = JwtUtils.createAccessToken(
-                merchant.getId(), jwtProperties.getAccessTokenTtl(), jwtProperties.getSecret());
+                merchant.getId(), jwtProperties.getAccessTokenTtl(), jwtProperties.getAccessSecret(),
+                JwtUtils.ROLE_MERCHANT);
         // 5. 登录态存 Redis（商家端专用 key：login:merchant:xxx）
         stringRedisTemplate.opsForValue().set(
                 RedisConstants.LOGIN_MERCHANT_KEY + merchant.getId(),

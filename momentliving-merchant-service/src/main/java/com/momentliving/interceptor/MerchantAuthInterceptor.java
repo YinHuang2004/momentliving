@@ -44,7 +44,7 @@ public class MerchantAuthInterceptor implements HandlerInterceptor {
         // 2. 解析 JWT 拿 merchantId
         Long merchantId;
         try {
-            merchantId = JwtUtils.getUserId(token, jwtProperties.getSecret());
+            merchantId = JwtUtils.getUserId(token, jwtProperties.getAccessSecret());
         } catch (Exception e) {
             log.warn("商家端 Token 解析失败: {}", e.getMessage());
             return unauthorized(response, "Token 无效或已过期");

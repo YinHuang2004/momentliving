@@ -56,10 +56,13 @@ export async function chatStream(message, conversationId, { onMeta, onChunk, onD
   // #ifdef H5
   const token = uni.getStorageSync('userToken')
   const { transformUrl } = await import('../utils/urlTransform.js')
-  const qs = `message=${encodeURIComponent(message)}` +
-    (conversationId ? `&conversationId=${conversationId}` : '')
-  const resp = await fetch(`${transformUrl('/api/ai/chat/stream')}?${qs}`, {
-    headers: token ? { Authorization: token } : {}
+  const resp = await fetch(transformUrl('/api/ai/chat/stream'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: token } : {})
+    },
+    body: JSON.stringify({ message, conversationId: conversationId || null })
   })
   if (!resp.ok || !resp.body) {
     onError && onError('AI 服务暂时不可用，请稍后重试')

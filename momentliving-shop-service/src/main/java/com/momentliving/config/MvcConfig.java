@@ -1,6 +1,7 @@
 package com.momentliving.config;
 
 import com.momentliving.interceptor.LoginInterceptor;
+import com.momentliving.interceptor.AdminWriteInterceptor;
 import com.momentliving.interceptor.UserContextInterceptor;
 import jakarta.annotation.Resource;
 import org.springframework.context.annotation.Configuration;
@@ -21,6 +22,9 @@ public class MvcConfig implements WebMvcConfigurer {
 
     @Resource
     private LoginInterceptor loginInterceptor;
+
+    @Resource
+    private AdminWriteInterceptor adminWriteInterceptor;
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
@@ -49,5 +53,10 @@ public class MvcConfig implements WebMvcConfigurer {
         registry.addInterceptor(loginInterceptor)
                 .addPathPatterns("/shop/favorite/**")
                 .order(2);
+
+        // 第三层：店铺写操作必须是经过验签的管理员身份，直连服务同样不能绕过。
+        registry.addInterceptor(adminWriteInterceptor)
+                .addPathPatterns("/shop", "/shop/**")
+                .order(3);
     }
 }

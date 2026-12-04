@@ -43,7 +43,7 @@ public class AdminAuthInterceptor implements HandlerInterceptor {
         // 2. 解析 JWT 拿 adminId
         Long adminId;
         try {
-            adminId = JwtUtils.getUserId(token, jwtProperties.getSecret());
+            adminId = JwtUtils.getUserId(token, jwtProperties.getAccessSecret());
         } catch (Exception e) {
             log.warn("管理端 Token 解析失败: {}", e.getMessage());
             return unauthorized(response, "Token 无效或已过期");

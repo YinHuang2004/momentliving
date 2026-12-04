@@ -3,11 +3,19 @@ package com.momentliving.utils;
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSClientBuilder;
 import com.aliyun.oss.model.ObjectMetadata;
+import com.aliyun.oss.model.AbortMultipartUploadRequest;
+import com.aliyun.oss.model.CompleteMultipartUploadRequest;
+import com.aliyun.oss.model.InitiateMultipartUploadRequest;
+import com.aliyun.oss.model.PartETag;
+import com.aliyun.oss.model.UploadPartRequest;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -26,6 +34,19 @@ public class OssUtil {
     private String accessKeySecret; // RAM 用户 AccessKey Secret
     private String bucketName;      // 例如 momentliving-images
     private String urlPrefix;       // 例如 https://momentliving-images.oss-cn-hangzhou.aliyuncs.com
+    private transient OSS ossClient;
+
+    @PostConstruct
+    public void initClient() {
+        this.ossClient = new OSSClientBuilder().build(endpoint, accessKeyId, accessKeySecret);
+    }
+
+    @PreDestroy
+    public void shutdownClient() {
+        if (ossClient != null) {
+            ossClient.shutdown();
+        }
+    }
 
     /**
      * 有效访问前缀：优先取配置 urlPrefix；缺失时按 OSS 规范自动拼 https://{bucket}.{endpoint}，
@@ -46,16 +67,9 @@ public class OssUtil {
      * @return 完整访问 URL
      */
     public String upload(String objectKey, InputStream inputStream, String contentType) {
-        OSS ossClient = new OSSClientBuilder().build(endpoint, accessKeyId, accessKeySecret);
-        try {
-            // ContentType 按真实类型设置：优先用 multipart 的 image/*，否则按对象名后缀兜底。
-            // 不能所有图都写死 image/jpeg——PNG/WebP 被当成 JPEG 解码会显示灰图。
-            ObjectMetadata metadata = new ObjectMetadata();
-            metadata.setContentType(resolveContentType(objectKey, contentType));
-            ossClient.putObject(bucketName, objectKey, inputStream, metadata);
-        } finally {
-            ossClient.shutdown();
-        }
+        ObjectMetadata metadata = new ObjectMetadata();
+        metadata.setContentType(resolveContentType(objectKey, contentType));
+        ossClient.putObject(bucketName, objectKey, inputStream, metadata);
         return effectiveUrlPrefix() + "/" + objectKey;
     }
 
@@ -79,12 +93,34 @@ public class OssUtil {
      * @param objectKey 对象路径（不含 urlPrefix，调用方从完整 URL 中截取）
      */
     public void delete(String objectKey) {
-        OSS ossClient = new OSSClientBuilder().build(endpoint, accessKeyId, accessKeySecret);
-        try {
-            ossClient.deleteObject(bucketName, objectKey);
-        } finally {
-            ossClient.shutdown();
-        }
+        ossClient.deleteObject(bucketName, objectKey);
+    }
+
+    public String initiateMultipart(String objectKey) {
+        return ossClient.initiateMultipartUpload(
+                new InitiateMultipartUploadRequest(bucketName, objectKey)).getUploadId();
+    }
+
+    public PartETag uploadPart(String objectKey, String uploadId, int partNumber,
+                              InputStream inputStream, long partSize) {
+        UploadPartRequest request = new UploadPartRequest();
+        request.setBucketName(bucketName);
+        request.setKey(objectKey);
+        request.setUploadId(uploadId);
+        request.setPartNumber(partNumber);
+        request.setPartSize(partSize);
+        request.setInputStream(inputStream);
+        return ossClient.uploadPart(request).getPartETag();
+    }
+
+    public String completeMultipart(String objectKey, String uploadId, List<PartETag> parts) {
+        ossClient.completeMultipartUpload(
+                new CompleteMultipartUploadRequest(bucketName, objectKey, uploadId, parts));
+        return effectiveUrlPrefix() + "/" + objectKey;
+    }
+
+    public void abortMultipart(String objectKey, String uploadId) {
+        ossClient.abortMultipartUpload(new AbortMultipartUploadRequest(bucketName, objectKey, uploadId));
     }
 
     /**
@@ -95,6 +131,9 @@ public class OssUtil {
      * @param dir              业务目录（blogs/shops/avatars/...）
      */
     public String generateObjectKey(String originalFilename, String dir) {
+        if (originalFilename == null || originalFilename.isBlank()) {
+            throw new IllegalArgumentException("文件名不能为空");
+        }
         // 后缀：兼容 "a.jpg" 与 "a.jpeg?x=1" 等异常情况，取最后一个 . 之后的内容
         int dot = originalFilename.lastIndexOf(".");
         String suffix = dot >= 0 ? originalFilename.substring(dot) : ".jpg";
@@ -116,6 +155,13 @@ public class OssUtil {
      */
     public String extractObjectKey(String url) {
         String prefix = effectiveUrlPrefix() + "/";
-        return url.startsWith(prefix) ? url.substring(prefix.length()) : url;
+        if (url == null || !url.startsWith(prefix)) {
+            throw new IllegalArgumentException("只能操作当前 OSS Bucket 中的文件");
+        }
+        String objectKey = url.substring(prefix.length());
+        if (objectKey.isBlank() || objectKey.contains("..") || objectKey.startsWith("/")) {
+            throw new IllegalArgumentException("非法 OSS 对象路径");
+        }
+        return objectKey;
     }
 }

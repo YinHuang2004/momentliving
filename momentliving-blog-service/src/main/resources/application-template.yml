@@ -43,7 +43,8 @@ springdoc:
 # JWT（03 章阶段 RefreshTokenInterceptor 仍在本服务解析 JWT，07 章上移到网关后删除）
 momentliving:
   jwt:
-    secret: # 请填写你的 JWT 密钥
+    access-secret: # 请填写 Access Token JWT 密钥
+    refresh-secret: # 请填写 Refresh Token JWT 密钥
     access-token-ttl: 30
     refresh-token-ttl: 7
     token-name: authorization

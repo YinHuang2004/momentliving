@@ -10,7 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -31,9 +31,9 @@ import java.util.UUID;
  *
  * 📌 核心职责（按 filter() 方法的执行顺序）：
  * 1. 进门先剥离客户端伪造的内部身份头（X-User-Id 等只允许由本过滤器签名写入）
- * 2. 白名单放行（精确 → 前缀 → GET 方法感知 三级匹配）
- * 3. 解析 JWT AccessToken → 获取 userId（自包含身份，无需查库）
- * 4. Redis 三级登录态回查（login:refresh → login:admin → login:merchant，获得服务端吊销能力）
+ * 2. 先拒绝 /feign/ 内部接口，再执行白名单（精确 → 前缀 → GET 方法感知）
+ * 3. 解析 JWT AccessToken → 获取 userId 与 role（自包含身份，无需查库）
+ * 4. 按 role 回查对应 Redis 登录态（获得服务端吊销能力）
  * 5. 滑动续期（仅用户态，活跃用户 7 天不过期；管理端/商家端不续期）
  * 6. HMAC 签名身份头后放行（下游 InternalRequestVerifier 验签后才信任 X-User-Id）
  *
@@ -48,24 +48,20 @@ import java.util.UUID;
 @Slf4j
 public class AuthGlobalFilter implements GlobalFilter, Ordered {
 
-    /** 管理端 Token 可访问的路径边界（不是白名单：命中仍要求 login:admin:{id} 存在且 Token 一致） */
-    private static final List<String> ADMIN_MANAGE_PREFIX = List.of(
-            "/admin", "/shop", "/voucher", "/file", "/ai");
-    /** 商家端模式仅放行 /merchant/**（商家登录态只对商家端接口有效） */
+    /** 商家端模式仅放行 /merchant/**、AI 商家助手与共享文件服务。 */
     private static final String MERCHANT_PREFIX = "/merchant/";
-    /** AI 商家助手（/ai/merchant/**）也走商家态：商家 token 换 X-Merchant-Id 透传给 ai-service */
     private static final String MERCHANT_AI_PREFIX = "/ai/merchant/";
 
     private final JwtProperties jwtProperties;
     private final InternalAuthProperties internalAuthProperties;
-    private final StringRedisTemplate stringRedisTemplate;
+    private final ReactiveStringRedisTemplate redisTemplate;
 
     public AuthGlobalFilter(JwtProperties jwtProperties,
                             InternalAuthProperties internalAuthProperties,
-                            StringRedisTemplate stringRedisTemplate) {
+                            ReactiveStringRedisTemplate redisTemplate) {
         this.jwtProperties = jwtProperties;
         this.internalAuthProperties = internalAuthProperties;
-        this.stringRedisTemplate = stringRedisTemplate;
+        this.redisTemplate = redisTemplate;
     }
 
     @Override
@@ -77,84 +73,90 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
         String path = cleanRequest.getURI().getPath();
         HttpMethod method = cleanRequest.getMethod();
 
-        // ========== 2. 三级白名单（精确 → 前缀 → GET 方法感知） ==========
+        // ========== 2. 内部路径优先拒绝 ==========
+        // 必须早于公共 GET 白名单。例如 /voucher/feign/** 同时匹配 /voucher/**，
+        // 如果先判断白名单，就会把内部接口交给下游兜底，网关边界本身出现缺口。
+        if (isInternalPath(path)) {
+            return forbidden(cleanExchange, "内部接口禁止外部访问");
+        }
+
+        // ========== 3. 三级白名单（精确 → 前缀 → GET 方法感知） ==========
         // 白名单路径不做任何鉴权，但身份头已在第 1 步剥离，下游拿到的永远是"干净"请求
         if (isPublic(path, method)) {
             log.debug("白名单放行: {}", path);
             return chain.filter(cleanExchange);
         }
 
-        // ========== 3. 校验 Token 是否携带 + JWT 验签解析 userId ==========
+        // ========== 4. 校验 Token 是否携带 + JWT 验签解析身份 ==========
         // 签名校验 + 过期校验都在 JwtUtils 内完成，伪造/过期的 token 会抛异常
-        // 三种账号的 JWT payload 都是 userId，无 role claim，身份靠第 4 步的 Redis key 分流
+        // AccessToken 携带 userId + role；RefreshToken 使用独立密钥，不能冒充业务 AccessToken。
         String token = cleanRequest.getHeaders().getFirst(jwtProperties.getTokenName());
         if (StrUtil.isBlank(token)) {
             log.warn("未携带 Token: {}", path);
             return unauthorized(cleanExchange, "未登录，请先登录");
         }
-        Long userId;
+        JwtUtils.AccessIdentity identity;
         try {
-            userId = JwtUtils.getUserId(token, jwtProperties.getSecret());
+            identity = JwtUtils.getAccessIdentity(token, jwtProperties.getAccessSecret());
         } catch (Exception e) {
             log.warn("Token 解析失败: {} -> {}", path, e.getMessage());
             return unauthorized(cleanExchange, "Token 无效或已过期");
         }
 
-        // ========== 4. Redis 三级登录态回查（吊销能力的关键一步） ==========
-        // JWT 是无状态的，单看签名无法"作废"；本步让网关获得服务端吊销能力：
-        // 改密码 / 找回密码 / 退出登录会删除 login:refresh:{userId}，
-        // 该用户所有已签发 AccessToken 随即在网关 401，无需等 JWT 自然过期。
-        // 用户态：key 存的值是 RefreshToken，与请求携带的 AccessToken 本就不同值，
-        //         所以只判断"存在与否"，不比对值（允许多端登录并存）；
-        // 管理端/商家端：key 存的就是 AccessToken 本身，必须与请求头完全相等
-        //         （防串号），且请求路径必须在对应前缀边界内——三重条件缺一不可。
-        String userLogin = stringRedisTemplate.opsForValue()
-                .get(RedisConstants.LOGIN_USER_KEY + userId);
-        boolean adminMode = false;
-        boolean merchantMode = false;
-        if (StrUtil.isBlank(userLogin)) {
-            adminMode = hitAdminLogin(userId, token, path);
-            if (!adminMode) {
-                merchantMode = hitMerchantLogin(userId, token, path);
-            }
-            if (!adminMode && !merchantMode) {
-                return unauthorized(cleanExchange, "登录已过期，请重新登录");
-            }
-            log.debug("管理端/商家端模式放行: id={}, admin={}, merchant={}, path={}",
-                    userId, adminMode, merchantMode, path);
+        Long userId = identity.userId();
+        String role = identity.role();
+        if (!isRoleAllowed(role, path, method)) {
+            log.warn("角色越权访问: role={}, id={}, method={}, path={}", role, userId, method, path);
+            return forbidden(cleanExchange, "无权访问该资源");
         }
 
-        // ========== 5. 滑动续期（仅用户态） ==========
-        // 活跃用户每次过网关把 login:refresh:{userId} 续到 7 天（被动续期），
-        // 闲置 7 天后 key 过期、登录态失效；管理端/商家端 Token 短时效不续期（见文档 Q7）
-        if (!adminMode && !merchantMode) {
-            stringRedisTemplate.expire(RedisConstants.LOGIN_USER_KEY + userId, Duration.ofDays(7));
-        }
-
-        // ========== 6. HMAC 签名身份头后放行 ==========
-        // 身份头只允许由本过滤器签名写入：下游 InternalRequestVerifier 用同一 secret
-        // 重算签名并常量时间比对，60 秒时钟窗外即作废——内网也不能裸信 header
-        return chain.filter(withSignedIdentity(cleanExchange, userId, adminMode, merchantMode));
+        // ========== 5. 响应式登录态回查 ==========
+        // USER 使用 GETEX 一次往返同时读取并滑动续期；ADMIN/MERCHANT 的短期 token 必须与 Redis 完全一致。
+        String loginKey = loginKey(role, userId);
+        Mono<String> state = JwtUtils.ROLE_USER.equals(role)
+                ? redisTemplate.opsForValue().getAndExpire(loginKey, Duration.ofDays(7))
+                : redisTemplate.opsForValue().get(loginKey);
+        return state
+                .filter(value -> isValidLoginState(role, value, token))
+                .switchIfEmpty(Mono.defer(() -> unauthorized(cleanExchange, "登录已过期，请重新登录").then(Mono.empty())))
+                .flatMap(value -> chain.filter(withSignedIdentity(cleanExchange, userId, role)));
     }
 
-    /** 管理端回查：路径在管理前缀边界内 + login:admin:{id} 存在 + Redis 值与请求 Token 完全相等 */
-    private boolean hitAdminLogin(Long userId, String token, String path) {
-        if (ADMIN_MANAGE_PREFIX.stream().noneMatch(path::startsWith)) {
-            return false;
-        }
-        String adminToken = stringRedisTemplate.opsForValue()
-                .get(RedisConstants.LOGIN_ADMIN_KEY + userId);
-        return StrUtil.isNotBlank(adminToken) && adminToken.equals(token);
+    private String loginKey(String role, Long id) {
+        return switch (role) {
+            case JwtUtils.ROLE_ADMIN -> RedisConstants.LOGIN_ADMIN_KEY + id;
+            case JwtUtils.ROLE_MERCHANT -> RedisConstants.LOGIN_MERCHANT_KEY + id;
+            case JwtUtils.ROLE_USER -> RedisConstants.LOGIN_USER_KEY + id;
+            default -> throw new IllegalArgumentException("未知角色: " + role);
+        };
     }
 
-    /** 商家端回查：路径为 /merchant/** 或 /ai/merchant/** + login:merchant:{id} 存在 + 值完全相等 */
-    private boolean hitMerchantLogin(Long userId, String token, String path) {
-        if (!path.startsWith(MERCHANT_PREFIX) && !path.startsWith(MERCHANT_AI_PREFIX)) {
-            return false;
+    private boolean isValidLoginState(String role, String stored, String token) {
+        if (StrUtil.isBlank(stored)) return false;
+        return JwtUtils.ROLE_USER.equals(role) || stored.equals(token);
+    }
+
+    private boolean isInternalPath(String path) {
+        return path.startsWith("/feign/") || path.contains("/feign/");
+    }
+
+    /** 路由级角色授权：默认用户域；管理、商家和共享能力使用显式边界。 */
+    private boolean isRoleAllowed(String role, String path, HttpMethod method) {
+        boolean adminOnly = path.startsWith("/admin/")
+                || path.startsWith("/ai/knowledge/")
+                || ((path.equals("/shop") || path.startsWith("/shop/"))
+                    && !path.startsWith("/shop/favorite/")
+                    && !HttpMethod.GET.equals(method))
+                || ((path.equals("/voucher") || path.startsWith("/voucher/"))
+                    && !HttpMethod.GET.equals(method));
+        boolean merchantOnly = path.startsWith(MERCHANT_PREFIX) || path.startsWith(MERCHANT_AI_PREFIX);
+        if (adminOnly) return JwtUtils.ROLE_ADMIN.equals(role);
+        if (merchantOnly) return JwtUtils.ROLE_MERCHANT.equals(role);
+        if (path.startsWith("/file/") || path.startsWith("/ai/chat")) {
+            return JwtUtils.ROLE_USER.equals(role) || JwtUtils.ROLE_ADMIN.equals(role)
+                    || JwtUtils.ROLE_MERCHANT.equals(role);
         }
-        String merchantToken = stringRedisTemplate.opsForValue()
-                .get(RedisConstants.LOGIN_MERCHANT_KEY + userId);
-        return StrUtil.isNotBlank(merchantToken) && merchantToken.equals(token);
+        return JwtUtils.ROLE_USER.equals(role);
     }
 
     /** 三级白名单：①精确 Set ②前缀 List ③GET 方法感知（读接口放行、写接口拦下） */
@@ -214,15 +216,14 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
     }
 
     /** 出门签名：按身份类型写入对应身份头 + 时间戳/nonce/HMAC 签名 */
-    private ServerWebExchange withSignedIdentity(ServerWebExchange exchange, Long userId,
-                                                 boolean adminMode, boolean merchantMode) {
+    private ServerWebExchange withSignedIdentity(ServerWebExchange exchange, Long userId, String role) {
         ServerHttpRequest request = exchange.getRequest();
         String timestamp = Long.toString(Instant.now().getEpochSecond());
         String nonce = UUID.randomUUID().toString();
         // 三种身份互斥：只有命中的那一端写入自己的身份头，其余传 null（canonical 串中为空串）
-        String uid = (!adminMode && !merchantMode) ? userId.toString() : null;
-        String adminId = adminMode ? userId.toString() : null;
-        String merchantId = merchantMode ? userId.toString() : null;
+        String uid = JwtUtils.ROLE_USER.equals(role) ? userId.toString() : null;
+        String adminId = JwtUtils.ROLE_ADMIN.equals(role) ? userId.toString() : null;
+        String merchantId = JwtUtils.ROLE_MERCHANT.equals(role) ? userId.toString() : null;
         String signature = InternalRequestSigner.sign(
                 internalAuthProperties.requiredSecret(), request.getMethod().name(),
                 request.getURI().getPath(), timestamp, nonce, uid, adminId, merchantId, null);
@@ -244,6 +245,15 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
         response.setStatusCode(HttpStatus.UNAUTHORIZED);
         response.getHeaders().set("Content-Type", "application/json;charset=UTF-8");
         String body = "{\"code\":401,\"msg\":\"" + message + "\",\"data\":null}";
+        return response.writeWith(Mono.just(response.bufferFactory()
+                .wrap(body.getBytes(StandardCharsets.UTF_8))));
+    }
+
+    private Mono<Void> forbidden(ServerWebExchange exchange, String message) {
+        ServerHttpResponse response = exchange.getResponse();
+        response.setStatusCode(HttpStatus.FORBIDDEN);
+        response.getHeaders().set("Content-Type", "application/json;charset=UTF-8");
+        String body = "{\"code\":403,\"msg\":\"" + message + "\",\"data\":null}";
         return response.writeWith(Mono.just(response.bufferFactory()
                 .wrap(body.getBytes(StandardCharsets.UTF_8))));
     }

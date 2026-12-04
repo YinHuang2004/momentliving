@@ -2,6 +2,7 @@ package com.momentliving;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
  * 文件服务启动类
@@ -9,6 +10,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * 存储策略：LocalImageStorage（本地磁盘）/ OssImageStorage（阿里云 OSS），由 storage.type 配置切换
  */
 @SpringBootApplication
+@EnableScheduling
 public class FileServiceApplication {
     public static void main(String[] args) {
         SpringApplication.run(FileServiceApplication.class, args);

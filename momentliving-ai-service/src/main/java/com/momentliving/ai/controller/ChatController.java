@@ -39,14 +39,13 @@ public class ChatController {
         return Result.success(chatService.chat(identity, req));
     }
 
-    @GetMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<String>> chatStream(
             @RequestHeader(value = UserIdentity.HEADER_USER, required = false) String user,
             @RequestHeader(value = UserIdentity.HEADER_MERCHANT, required = false) String merchant,
             @RequestHeader(value = UserIdentity.HEADER_ADMIN, required = false) String admin,
-            @RequestParam("message") String message,
-            @RequestParam(value = "conversationId", required = false) Long conversationId) {
+            @RequestBody ChatRequest req) {
         UserIdentity identity = UserIdentity.of(user, merchant, admin).requireChatUser();
-        return chatService.stream(identity, message, conversationId);
+        return chatService.stream(identity, req.message(), req.conversationId());
     }
 }

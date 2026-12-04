@@ -49,7 +49,7 @@ public class ChatHandshakeInterceptor implements HandshakeInterceptor {
         Long userId = null;
         if (StrUtil.isNotBlank(token)) {
             try {
-                userId = JwtUtils.getUserId(token, jwtProperties.getSecret());
+                userId = JwtUtils.getUserId(token, jwtProperties.getAccessSecret());
             } catch (Exception e) {
                 // 签名无效/过期：userId 保持 null
             }

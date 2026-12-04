@@ -58,7 +58,8 @@ public class AdminServiceImpl implements AdminService {
         //     无需再按 role 区分；前端多传的 role 字段会被 Jackson 忽略
         // 4. 签发管理端 AccessToken（key 用管理员 id + 前缀，与用户端隔离）
         String token = JwtUtils.createAccessToken(
-                admin.getId(), jwtProperties.getAccessTokenTtl(), jwtProperties.getSecret());
+                admin.getId(), jwtProperties.getAccessTokenTtl(), jwtProperties.getAccessSecret(),
+                JwtUtils.ROLE_ADMIN);
         // 5. 登录态存 Redis（管理端专用 key：login:admin:xxx）
         stringRedisTemplate.opsForValue().set(
                 RedisConstants.LOGIN_ADMIN_KEY + admin.getId(),

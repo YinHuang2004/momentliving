@@ -1,5 +1,8 @@
 package com.momentliving.api.config;
 
+import com.momentliving.api.interceptor.FeignIdentityInterceptor;
+import com.momentliving.properties.InternalAuthProperties;
+import feign.RequestInterceptor;
 import feign.codec.Encoder;
 import feign.form.spring.SpringFormEncoder;
 import org.springframework.context.annotation.Bean;
@@ -14,5 +17,10 @@ public class FileClientConfig {
     @Bean
     public Encoder multipartEncoder() {
         return new SpringFormEncoder();
+    }
+
+    @Bean
+    public RequestInterceptor identityInterceptor(InternalAuthProperties properties) {
+        return new FeignIdentityInterceptor(properties);
     }
 }

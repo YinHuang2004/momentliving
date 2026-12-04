@@ -1,6 +1,7 @@
 package com.momentliving.config;
 
 import com.momentliving.interceptor.LoginInterceptor;
+import com.momentliving.interceptor.AdminVoucherWriteInterceptor;
 import com.momentliving.interceptor.UserContextInterceptor;
 import jakarta.annotation.Resource;
 import org.springframework.context.annotation.Configuration;
@@ -18,6 +19,9 @@ public class MvcConfig implements WebMvcConfigurer {
 
     @Resource
     private LoginInterceptor loginInterceptor;
+
+    @Resource
+    private AdminVoucherWriteInterceptor adminVoucherWriteInterceptor;
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
@@ -43,5 +47,9 @@ public class MvcConfig implements WebMvcConfigurer {
                         "/v3/api-docs/**"
                 )
                 .order(1);
+
+        registry.addInterceptor(adminVoucherWriteInterceptor)
+                .addPathPatterns("/voucher", "/voucher/**")
+                .order(2);
     }
 }

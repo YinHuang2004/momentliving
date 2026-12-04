@@ -90,8 +90,8 @@ class ShopServiceImplTest {
         assertEquals("测试奶茶店", vo.getName());
         verify(valueOps).set(eq(CACHE_KEY), contains("测试奶茶店"),
                 anyLong(), eq(TimeUnit.SECONDS));
-        // 锁必须在 finally 里被释放
-        verify(stringRedisTemplate).delete(RedisConstants.LOCK_SHOP_KEY + SHOP_ID);
+        // 锁必须用 Lua 比较 owner token 后释放，不能直接 delete 误删其他线程的新锁。
+        verify(stringRedisTemplate).execute(any(), anyList(), anyString());
     }
 
     @Test

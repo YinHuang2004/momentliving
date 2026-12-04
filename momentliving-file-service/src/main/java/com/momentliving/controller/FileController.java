@@ -2,6 +2,8 @@ package com.momentliving.controller;
 
 import com.momentliving.result.Result;
 import com.momentliving.service.ImageStorage;
+import com.momentliving.service.MultipartUploadService;
+import com.momentliving.utils.ImageSignatureValidator;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.*;
@@ -15,8 +17,7 @@ import java.util.Set;
  * POST   /file/upload?dir=blogs|shops|avatars|icons|vouchers|reviews  上传
  * DELETE /file/delete?url=xxx                                         删除
  *
- * 安全校验：目录白名单 + 图片后缀白名单 + 文件名清洗；文件大小由 Nacos 配置
- * spring.servlet.multipart.max-file-size 限制（默认 5MB）。
+ * 安全校验：目录白名单 + 图片后缀白名单 + 文件头魔数 + 文件名清洗；单请求大小由 Nacos 配置限制。
  */
 @Slf4j
 @RestController
@@ -35,6 +36,9 @@ public class FileController {
     @Resource
     private ImageStorage imageStorage;
 
+    @Resource
+    private MultipartUploadService multipartUploadService;
+
     /**
      * 通用上传：POST /file/upload?dir=blogs （form-data: file）
      */
@@ -49,7 +53,8 @@ public class FileController {
         if (!ALLOWED_EXTENSIONS.contains(extension)) {
             return Result.error("不支持的文件类型: " + extension + "，允许: " + ALLOWED_EXTENSIONS);
         }
-        String url = imageStorage.upload(file, safeDir);
+        ImageSignatureValidator.validate(file);
+        String url = imageStorage.upload(file, safeDir, owner());
         log.debug("文件上传成功: dir={}, ext={}, url={}", safeDir, extension, url);
         return Result.success(url);
     }
@@ -62,7 +67,47 @@ public class FileController {
         if (url == null || url.isBlank()) {
             return Result.error("url 不能为空");
         }
-        imageStorage.delete(url);
+        imageStorage.delete(url, owner());
+        return Result.success();
+    }
+
+    /** 初始化 OSS Multipart；固定 8MB 分片，现有 10MB 单文件限制即单分片上限。 */
+    @PostMapping("/file/multipart/init")
+    public Result<MultipartUploadService.InitResult> initMultipart(
+            @RequestBody MultipartUploadService.InitCommand command) {
+        if (command == null) {
+            throw new IllegalArgumentException("分片上传参数不能为空");
+        }
+        checkDir(command.dir());
+        String extension = getSafeExtension(command.filename());
+        if (!ALLOWED_EXTENSIONS.contains(extension)) {
+            throw new IllegalArgumentException("不支持的文件类型: " + extension);
+        }
+        return Result.success(multipartUploadService.init(command, owner()));
+    }
+
+    @PostMapping("/file/multipart/{sessionId}/part")
+    public Result<MultipartUploadService.UploadedPart> uploadPart(
+            @PathVariable String sessionId,
+            @RequestParam int partNumber,
+            @RequestParam String partHash,
+            @RequestPart("chunk") MultipartFile chunk) {
+        return Result.success(multipartUploadService.uploadPart(sessionId, partNumber, partHash, chunk, owner()));
+    }
+
+    @GetMapping("/file/multipart/{sessionId}/parts")
+    public Result<java.util.List<MultipartUploadService.UploadedPart>> uploadedParts(@PathVariable String sessionId) {
+        return Result.success(multipartUploadService.uploadedParts(sessionId, owner()));
+    }
+
+    @PostMapping("/file/multipart/{sessionId}/complete")
+    public Result<MultipartUploadService.CompleteResult> completeMultipart(@PathVariable String sessionId) {
+        return Result.success(multipartUploadService.complete(sessionId, owner()));
+    }
+
+    @DeleteMapping("/file/multipart/{sessionId}")
+    public Result<Void> abortMultipart(@PathVariable String sessionId) {
+        multipartUploadService.abort(sessionId, owner());
         return Result.success();
     }
 
@@ -86,5 +131,23 @@ public class FileController {
         }
         return originalFilename.substring(dotIndex + 1).trim().toLowerCase()
                 .replaceAll("[\\\\/]", "");
+    }
+
+    private String owner() {
+        String admin = currentHeader("X-Admin-Id");
+        if (admin != null) return "A:" + admin;
+        String merchant = currentHeader("X-Merchant-Id");
+        if (merchant != null) return "M:" + merchant;
+        String user = currentHeader("X-User-Id");
+        if (user != null) return "U:" + user;
+        return "S:INTERNAL";
+    }
+
+    private String currentHeader(String name) {
+        jakarta.servlet.http.HttpServletRequest request =
+                ((org.springframework.web.context.request.ServletRequestAttributes)
+                        org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes()).getRequest();
+        String value = request.getHeader(name);
+        return value == null || value.isBlank() ? null : value;
     }
 }

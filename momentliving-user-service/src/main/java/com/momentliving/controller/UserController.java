@@ -56,7 +56,7 @@ public class UserController {
      */
     @PostMapping("/login")
     public Result<LoginVO> login(@RequestBody LoginFormDTO loginForm) {
-        log.info("用户来登录啦:{}", loginForm);
+        log.info("用户登录请求，loginType={}", loginForm == null ? null : loginForm.getLoginType());
         return userService.login(loginForm);
     }
     @PostMapping("/refresh")

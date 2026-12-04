@@ -1,6 +1,7 @@
 package com.momentliving.service.impl;
 
 import com.momentliving.service.ImageStorage;
+import com.momentliving.service.FileOwnershipService;
 import com.momentliving.utils.OssUtil;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Component;
@@ -18,18 +19,26 @@ public class OssImageStorage implements ImageStorage {
     @Resource
     private OssUtil ossUtil;
 
+    @Resource
+    private FileOwnershipService ownershipService;
+
     @Override
-    public String upload(MultipartFile file, String dir) {
+    public String upload(MultipartFile file, String dir, String owner) {
         try {
             String objectKey = ossUtil.generateObjectKey(file.getOriginalFilename(), dir);
-            return ossUtil.upload(objectKey, file.getInputStream(), file.getContentType());
+            String url = ossUtil.upload(objectKey, file.getInputStream(), file.getContentType());
+            ownershipService.record(objectKey, owner);
+            return url;
         } catch (IOException e) {
             throw new RuntimeException("OSS 上传失败", e);
         }
     }
 
     @Override
-    public void delete(String url) {
-        ossUtil.delete(ossUtil.extractObjectKey(url));
+    public void delete(String url, String owner) {
+        String objectKey = ossUtil.extractObjectKey(url);
+        ownershipService.requireOwner(objectKey, owner);
+        ossUtil.delete(objectKey);
+        ownershipService.remove(objectKey);
     }
 }

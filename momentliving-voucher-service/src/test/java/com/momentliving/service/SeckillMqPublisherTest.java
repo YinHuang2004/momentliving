@@ -13,6 +13,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 class SeckillMqPublisherTest {
 
     @Test
@@ -39,6 +41,22 @@ class SeckillMqPublisherTest {
                 any(MessagePostProcessor.class), any(CorrelationData.class));
 
         assertFalse(new SeckillMqPublisher(template).publish(order()));
+    }
+
+    @Test
+    void asyncPublisherReportsConfirmWithoutBlockingCaller() {
+        RabbitTemplate template = mock(RabbitTemplate.class);
+        doAnswer(invocation -> {
+            CorrelationData data = invocation.getArgument(4);
+            data.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(template).convertAndSend(anyString(), anyString(), any(),
+                any(MessagePostProcessor.class), any(CorrelationData.class));
+        AtomicReference<Boolean> result = new AtomicReference<>();
+
+        new SeckillMqPublisher(template).publishAsync(order(), result::set);
+
+        assertTrue(result.get());
     }
 
     private VoucherOrder order() {

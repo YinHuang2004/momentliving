@@ -37,6 +37,8 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -196,15 +198,9 @@ public class BlogServiceImpl implements BlogService {
             return Collections.emptyList();
         }
         List<Long> blogIds = favorites.stream().map(BlogFavorite::getBlogId).collect(Collectors.toList());
-        return blogMapper.selectBlogsByIds(blogIds).stream()
-                .map(blog -> {
-                    BlogVO vo = BeanUtil.copyProperties(blog, BlogVO.class);
-                    queryUserInfo(vo);
-                    isBlogLiked(vo);
-                    vo.setIsFavorite(true);
-                    return vo;
-                })
-                .collect(Collectors.toList());
+        List<BlogVO> blogs = toBlogVOs(blogMapper.selectBlogsByIds(blogIds));
+        blogs.forEach(blog -> blog.setIsFavorite(true));
+        return blogs;
     }
 
     /**
@@ -220,14 +216,7 @@ public class BlogServiceImpl implements BlogService {
             return Collections.emptyList();
         }
         List<Long> blogIds = blogIdStrs.stream().map(Long::valueOf).collect(Collectors.toList());
-        return blogMapper.selectBlogsByIds(blogIds).stream()
-                .map(blog -> {
-                    BlogVO vo = BeanUtil.copyProperties(blog, BlogVO.class);
-                    queryUserInfo(vo);
-                    isBlogLiked(vo);
-                    return vo;
-                })
-                .collect(Collectors.toList());
+        return toBlogVOs(blogMapper.selectBlogsByIds(blogIds));
     }
 
     /** 某用户的博客列表：分页，按创建时间倒序 */
@@ -237,14 +226,7 @@ public class BlogServiceImpl implements BlogService {
         queryWrapper.eq(Blog::getUserId, userId)
                 .orderByDesc(Blog::getCreateTime);
         List<Blog> records = blogMapper.selectPage(new Page<>(current, pageSize), queryWrapper).getRecords();
-        return records.stream()
-                .map(blog -> {
-                    BlogVO vo = BeanUtil.copyProperties(blog, BlogVO.class);
-                    queryUserInfo(vo);
-                    isBlogLiked(vo);
-                    return vo;
-                })
-                .collect(Collectors.toList());
+        return toBlogVOs(records);
     }
 
     /** 热门博客：按点赞数倒序分页 */
@@ -253,16 +235,7 @@ public class BlogServiceImpl implements BlogService {
         LambdaQueryWrapper<Blog> wrapper = new LambdaQueryWrapper<>();
         wrapper.orderByDesc(Blog::getLiked);
         List<Blog> records = blogMapper.selectPage(new Page<>(current, pageSize), wrapper).getRecords();
-        return records.stream()
-                .map(blog -> {
-                    BlogVO vo = BeanUtil.copyProperties(blog, BlogVO.class);
-                    // 查询用户信息
-                    queryUserInfo(vo);
-                    // 设置当前帖子的点赞状态
-                    isBlogLiked(vo);
-                    return vo;
-                })
-                .collect(Collectors.toList());
+        return toBlogVOs(records);
     }
 
     /** 博客详情：查库后回填作者信息、点赞/收藏状态 */
@@ -273,8 +246,8 @@ public class BlogServiceImpl implements BlogService {
             return null;
         }
         BlogVO vo = BeanUtil.copyProperties(blog, BlogVO.class);
-        // 查询用户信息
-        queryUserInfo(vo);
+        // 单篇详情也复用批量装配，避免列表接口今后重新退化为循环单查
+        fillUserInfo(List.of(vo));
         // 查询当前帖子是否被当前用户点赞过
         isBlogLiked(vo);
         // 查询当前用户是否收藏过该博客（详情页收藏按钮状态）
@@ -335,16 +308,7 @@ public class BlogServiceImpl implements BlogService {
         //如果本次最小时间戳与上次相同，累加offset，下次跳过
         os = minTime == max ? os : os + offset;
         //根据id查询博客
-        List<BlogVO> blogList = blogMapper.selectBlogsByIds(ids).stream()
-                .map(blog -> BeanUtil.copyProperties(blog, BlogVO.class))
-                .collect(Collectors.toList());
-        //判断当前用户是否对当前博客进行点赞
-        for (BlogVO vo : blogList) {
-            //设置博客用户信息
-            queryUserInfo(vo);
-            //判断当前用户是否点赞
-            isBlogLiked(vo);
-        }
+        List<BlogVO> blogList = toBlogVOs(blogMapper.selectBlogsByIds(ids));
         // 6.封装并返回
         ScrollResult r = new ScrollResult();
         r.setList(blogList);
@@ -431,13 +395,54 @@ public class BlogServiceImpl implements BlogService {
         vo.setIsLike(score!=null);
 
     }
-    /** 回填作者昵称头像（Feign 调 user-service，失败时保持 VO 原值） */
-    private void queryUserInfo(BlogVO vo) {
-        Result<UserVO> userResult = userClient.getUserInfo(vo.getUserId());
-        if(userResult!=null&&userResult.getData()!=null){
-            UserVO data = userResult.getData();
-            vo.setName(data.getNickName());
-            vo.setAuthorImages(data.getImages());
+
+    /**
+     * 博客列表统一装配：实体批量转 VO，作者信息一次 Feign 批查，点赞状态逐条从 Redis 判断。
+     * 作者批查把原来的 1 次博客查询 + N 次用户服务调用收敛为 1 + 1，避免跨服务 N+1。
+     */
+    private List<BlogVO> toBlogVOs(List<Blog> blogs) {
+        if (blogs == null || blogs.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<BlogVO> vos = blogs.stream()
+                .map(blog -> BeanUtil.copyProperties(blog, BlogVO.class))
+                .collect(Collectors.toList());
+        fillUserInfo(vos);
+        vos.forEach(this::isBlogLiked);
+        return vos;
+    }
+
+    /**
+     * 批量回填作者昵称头像：先对 authorId 去重，再一次调用 user-service，最后按 id 建 Map 回填。
+     * user-service 不可用时保留博客主体数据，避免非核心展示字段拖垮整个列表接口。
+     */
+    private void fillUserInfo(List<BlogVO> blogs) {
+        List<Long> userIds = blogs.stream()
+                .map(BlogVO::getUserId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toList());
+        if (userIds.isEmpty()) {
+            return;
+        }
+        try {
+            Result<List<UserVO>> userResult = userClient.selectUsersByIdsOrdered(userIds);
+            if (userResult == null || userResult.getData() == null) {
+                return;
+            }
+            Map<Long, UserVO> userMap = userResult.getData().stream()
+                    .filter(Objects::nonNull)
+                    .filter(user -> user.getId() != null)
+                    .collect(Collectors.toMap(UserVO::getId, user -> user, (first, ignored) -> first));
+            blogs.forEach(blog -> {
+                UserVO user = userMap.get(blog.getUserId());
+                if (user != null) {
+                    blog.setName(user.getNickName());
+                    blog.setAuthorImages(user.getImages());
+                }
+            });
+        } catch (Exception e) {
+            log.warn("批量查询博客作者失败，保留博客主体数据，userIds={}", userIds, e);
         }
     }
 }

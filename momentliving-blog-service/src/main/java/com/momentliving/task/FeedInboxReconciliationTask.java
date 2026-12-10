@@ -8,6 +8,7 @@ import com.momentliving.mapper.BlogMapper;
 import com.momentliving.mapper.FollowMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -15,6 +16,7 @@ import jakarta.annotation.Resource;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * Feed 收件箱对账任务（投递缺失补投）：按 MySQL 真源扫描近 7 天笔记，
@@ -43,6 +45,16 @@ public class FeedInboxReconciliationTask {
     /** 任务互斥锁：多实例部署时只允许一个实例执行本轮对账 */
     private static final String LOCK_KEY = "lock:task:feed-inbox-reconcile";
 
+    /**
+     * 解锁 Lua：只有锁的 value 仍等于本次持有的 token 才删除。
+     * 防误删——执行超过 55s 后锁已过期、可能已被其他实例重新获取，此时盲目 DEL
+     * 会把别人的新锁删掉，导致两个实例并行对账；token 校验保证只释放自己的锁。
+     * 与 ShopServiceImpl 的 UNLOCK_SCRIPT 同一写法（风格统一）。
+     */
+    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    + "return redis.call('del', KEYS[1]) else return 0 end", Long.class);
+
     @Resource
     private BlogMapper blogMapper;
     @Resource
@@ -53,8 +65,10 @@ public class FeedInboxReconciliationTask {
     /** 每 60s 扫描近 7 天笔记，对缺失的收件箱条目补投；抢不到锁则本轮跳过 */
     @Scheduled(fixedDelay = 60_000, initialDelay = 60_000)
     public void reconcileFeedInboxes() {
+        // 锁 value 用随机 token 而非固定 "1"：解锁时 Lua 校验 token，只释放自己持有的锁
+        String lockToken = UUID.randomUUID().toString();
         Boolean locked = stringRedisTemplate.opsForValue()
-                .setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(55));
+                .setIfAbsent(LOCK_KEY, lockToken, Duration.ofSeconds(55));
         if (!Boolean.TRUE.equals(locked)) {
             return; // 其他实例正在执行本轮对账
         }
@@ -66,7 +80,8 @@ public class FeedInboxReconciliationTask {
         } catch (Exception e) {
             log.error("Feed 收件箱对账异常，下一轮继续", e);
         } finally {
-            stringRedisTemplate.delete(LOCK_KEY);
+            // token 校验解锁：锁已过期并被其他实例接管时返回 0，不会误删别人的锁
+            stringRedisTemplate.execute(UNLOCK_SCRIPT, List.of(LOCK_KEY), lockToken);
         }
     }
 

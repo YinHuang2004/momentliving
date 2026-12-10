@@ -43,6 +43,16 @@ public class ShopController {
     }
 
     /**
+     * 缓存命中率只读指标：返回店铺详情的 hit/miss/total/hitRate。
+     * 口径：hit=未回源 MySQL 直接由缓存返回；miss=缓存未命中回源重建。
+     */
+    @GetMapping("/cache/metrics")
+    public Result<java.util.Map<String, Object>> cacheMetrics() {
+        return Result.success(
+                com.momentliving.service.impl.ShopServiceImpl.cacheMetricsSnapshot());
+    }
+
+    /**
      * ★ 新增店铺（内部 Feign 接口）：店铺上线唯一入口。
      *   业务规则：管理员不能直接新增店铺——店铺只能由商家提交开店申请
      *   （merchant-service POST /merchant/shop/apply），平台管理员审核通过后

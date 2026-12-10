@@ -15,6 +15,9 @@ public interface BlogService {
     /** 发布探店笔记：三重校验（shopId 必填/购买过/店铺存在）后落库，再推送粉丝收件箱 */
     Long saveBlog(BlogDTO blog);
 
+    /** 按作者查粉丝并逐个写 ZSet 收件箱（MQ 消费者复用，ZSet add 幂等） */
+    void fanOutToFollowers(Long blogId, Long authorId);
+
     /**
      * 当前登录用户可发布博客的店铺列表（购买过券的店铺，仅 id + 名称）
      */

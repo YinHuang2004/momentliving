@@ -162,8 +162,12 @@ public class VoucherOrderServiceImpl implements VoucherOrderService {
             return;
         }
         // DB 兜底校验一人一单（防止 Redis 和 DB 不一致）
+        // 只统计有效订单（待支付/已支付/已核销）：已关闭、已退款的订单库存已回补，不应继续占用限购名额
         LambdaQueryWrapper<VoucherOrder> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(VoucherOrder::getUserId, userId).eq(VoucherOrder::getVoucherId, voucherId);
+        wrapper.eq(VoucherOrder::getUserId, userId)
+                .eq(VoucherOrder::getVoucherId, voucherId)
+                .in(VoucherOrder::getStatus,
+                        OrderStatus.PENDING_PAY, OrderStatus.PAID, OrderStatus.USED);
         Long count = voucherOrderMapper.selectCount(wrapper);
         //判断
         if (count >= RedisConstants.SECKILL_LIMIT) {

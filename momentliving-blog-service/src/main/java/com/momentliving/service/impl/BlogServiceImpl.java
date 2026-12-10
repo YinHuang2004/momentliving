@@ -15,6 +15,8 @@ import com.momentliving.entity.BlogComments;
 import com.momentliving.entity.BlogFavorite;
 import com.momentliving.entity.Follow;
 import com.momentliving.exception.BadRequestException;
+import com.momentliving.config.BlogRabbitConfig;
+import com.momentliving.event.BlogFeedEvent;
 
 import com.momentliving.mapper.BlogCommentsMapper;
 import com.momentliving.mapper.BlogFavoriteMapper;
@@ -28,6 +30,7 @@ import com.momentliving.vo.ShopSimpleVO;
 import com.momentliving.vo.UserVO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
@@ -63,6 +66,8 @@ public class BlogServiceImpl implements BlogService {
     private VoucherClient voucherClient;
     @Resource
     private ShopClient shopClient;
+    @Resource
+    private RabbitTemplate rabbitTemplate;
 
     @Override
     public Long saveBlog(BlogDTO dto) {
@@ -85,19 +90,27 @@ public class BlogServiceImpl implements BlogService {
         blog.setUserId(user.getId());
         blog.setShopId(shopId);
         blogMapper.insert(blog);
-        //查询当前用户的所有粉丝
-        LambdaQueryWrapper<Follow> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(Follow::getFollowUserId, user.getId());
-        List<Follow> follows = followMapper.selectList(wrapper);
-        // 4.推送笔记id给所有粉丝
-        for (Follow follow : follows) {
-            // 4.1.获取粉丝id
-            Long userId = follow.getUserId();
-            // 4.2.推送
-            String key = RedisConstants.FEED_KEY + userId;
-            stringRedisTemplate.opsForZSet().add(key, blog.getId().toString(), System.currentTimeMillis());
-        }
+        // 异步 fan-out：只发一条 Feed 事件即返回，遍历粉丝写收件箱交给 MQ 消费者，
+        // 发布接口耗时不再随粉丝量级增长。ZSet add 幂等，重复消费安全。
+        rabbitTemplate.convertAndSend(
+                BlogRabbitConfig.BLOG_FEED_EXCHANGE,
+                BlogRabbitConfig.BLOG_FEED_ROUTING_KEY,
+                new BlogFeedEvent(blog.getId(), user.getId()));
         return blog.getId();
+    }
+
+    /**
+     * 消费者复用：按作者查粉丝并逐个写 ZSet 收件箱（从同步 fan-out 抽取的实际推送逻辑）。
+     * score 取当前时间戳；ZSet member 唯一，重复投递只更新 score，天然幂等。
+     */
+    public void fanOutToFollowers(Long blogId, Long authorId) {
+        List<Follow> follows = followMapper.selectList(new LambdaQueryWrapper<Follow>()
+                .eq(Follow::getFollowUserId, authorId));
+        long now = System.currentTimeMillis();
+        for (Follow follow : follows) {
+            stringRedisTemplate.opsForZSet()
+                    .add(RedisConstants.FEED_KEY + follow.getUserId(), blogId.toString(), now);
+        }
     }
 
     /**

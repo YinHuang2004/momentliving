@@ -45,6 +45,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import static com.baomidou.mybatisplus.core.toolkit.Wrappers.query;
@@ -82,6 +83,27 @@ public class ShopServiceImpl implements ShopService {
     private static final int CACHE_REBUILD_THREADS = 10;
     private static final int CACHE_REBUILD_QUEUE_CAPACITY = 100;
     private static final AtomicInteger CACHE_REBUILD_THREAD_INDEX = new AtomicInteger(1);
+
+    /**
+     * 店铺详情缓存命中埋点（进程内计数器）：
+     * HIT = 请求未回源 MySQL、直接由 Redis 缓存返回（含逻辑过期返回旧数据）；
+     * MISS = 缓存 blank 触发 buildCacheAndReturn 回源重建。
+     * 命中率口径 = HIT / (HIT + MISS)，只统计通过布隆过滤器的合法/误判请求。
+     */
+    private static final AtomicLong CACHE_HIT = new AtomicLong(0);
+    private static final AtomicLong CACHE_MISS = new AtomicLong(0);
+
+    /** 只读快照，供运维端点 /shop/cache/metrics 读取。 */
+    public static Map<String, Object> cacheMetricsSnapshot() {
+        long hit = CACHE_HIT.get();
+        long miss = CACHE_MISS.get();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("hit", hit);
+        m.put("miss", miss);
+        m.put("total", hit + miss);
+        m.put("hitRate", hit + miss == 0 ? null : (double) hit / (hit + miss));
+        return m;
+    }
     private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
             "if redis.call('get', KEYS[1]) == ARGV[1] then "
                     + "return redis.call('del', KEYS[1]) else return 0 end", Long.class);
@@ -114,6 +136,7 @@ public class ShopServiceImpl implements ShopService {
         String redisDataJson = stringRedisTemplate.opsForValue().get(key);
         // 2.缓存完全未命中（被物理删除/新增未预热/冷数据）：同步查DB重建
         if (StrUtil.isBlank(redisDataJson)) {
+            CACHE_MISS.incrementAndGet();
             return buildCacheAndReturn(id, key);
         }
 
@@ -124,6 +147,7 @@ public class ShopServiceImpl implements ShopService {
         LocalDateTime expireTime = redisData.getExpireTime();
         if(expireTime.isAfter(LocalDateTime.now())){
             //缓存没有过期直接返回缓存
+            CACHE_HIT.incrementAndGet();
             return BeanUtil.copyProperties(shop, ShopVO.class);
         }
 
@@ -145,6 +169,7 @@ public class ShopServiceImpl implements ShopService {
                     if(doubleCheckData.getExpireTime().isAfter(LocalDateTime.now())){
                         //双检发现缓存已经被其他线程重建且未过期：直接释放锁返回
                         unlock(lockKey, lockToken);
+                        CACHE_HIT.incrementAndGet();
                         return BeanUtil.copyProperties(doubleCheckData.getData(), ShopVO.class);
                     }
                 }
@@ -179,6 +204,7 @@ public class ShopServiceImpl implements ShopService {
             }
         }
         //无论是获取锁成功与否都需要返回数据（只是失败返回旧数据，成功返回新数据）
+        CACHE_HIT.incrementAndGet();
         return BeanUtil.copyProperties(redisData.getData(), ShopVO.class);
     }
 

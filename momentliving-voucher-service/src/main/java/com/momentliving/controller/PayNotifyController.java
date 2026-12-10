@@ -1,5 +1,6 @@
 package com.momentliving.controller;
 
+import com.momentliving.annotation.Idempotent;
 import com.momentliving.config.PayProperties;
 import com.momentliving.exception.BadRequestException;
 import com.momentliving.result.Result;
@@ -58,7 +59,12 @@ public class PayNotifyController {
     /**
      * mock 演示回调：本地无公网时模拟第三方支付成功。
      * 与真实回调走同一个 processPaid，验签位置由开关替代（开关关闭即视为非法请求）。
+     *
+     * <p>幂等：@Idempotent 10 秒窗口拦「演示页面连点」级别的重复触发（同 orderId 只放行一次）；
+     * 真正的钱上幂等仍由 processPaid 的订单/流水双 CAS 承担，窗口外重放同样安全。
+     * 凭证 getAndDelete 取后即焚，重复触发本就会因凭证失效被拒。
      */
+    @Idempotent(key = "'pay:mock:' + #orderId", ttlSeconds = 10, message = "回调处理中，请勿重复触发")
     @PostMapping(value = "/mock/notify")
     public String mockNotify(@RequestParam("orderId") Long orderId,
                              @RequestParam("amount") String amount,

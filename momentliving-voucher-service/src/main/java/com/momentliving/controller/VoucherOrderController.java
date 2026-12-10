@@ -1,5 +1,6 @@
 package com.momentliving.controller;
 
+import com.momentliving.annotation.Idempotent;
 import com.momentliving.constant.SystemConstants;
 import com.momentliving.entity.VoucherOrder;
 import com.momentliving.result.Result;
@@ -30,7 +31,12 @@ public class VoucherOrderController {
 
     /**
      * 普通券下单（同步落库；秒杀券走 seckill/{id}）
+     *
+     * <p>幂等：@Idempotent 10 秒窗口防连点/重复提交（同一用户 + 同一券只放行一次），
+     * 普通券不限购，窗口外的重复由用户自觉；秒杀链路不加本注解——
+     * Lua 限购计数已是原子幂等，多一层 SET NX 反而增加热点路径 RTT。
      */
+    @Idempotent(key = "'order:buy:' + #userId + ':' + #voucherId", ttlSeconds = 10)
     @PostMapping("buy/{id}")
     public Result<Long> buyVoucher(@PathVariable("id") Long voucherId) {
         return voucherOrderService.createBuyOrder(voucherId);

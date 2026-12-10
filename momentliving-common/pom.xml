@@ -64,6 +64,25 @@
             <scope>provided</scope>
         </dependency>
 
+        <!-- 注解式幂等组件（IdempotentAspect）编译需要 AspectJ 注解与织入器；
+             provided：运行时由使用方提供（voucher-service 已单独引入 aspectjweaver），
+             未引入的服务只要不加 @Idempotent 注解即不受影响 -->
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- 注解式幂等组件（IdempotentAspect）编译需要 StringRedisTemplate；
+             provided：运行时由使用方提供（各业务服务均已有 spring-boot-starter-data-redis），
+             网关等无阻塞 Redis 的服务不会传递引入，
+             配合切面的 @ConditionalOnBean(StringRedisTemplate.class) 自动跳过装配 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
         <!-- 所有使用 common + DataSource 的业务服务共享同一套数据库版本；无 DataSource 的网关会自动跳过。 -->
     </dependencies>
 </project>
